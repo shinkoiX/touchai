@@ -20,6 +20,31 @@ data class ChatHistoryEntry(
     val pairedChatId: String? = null,
     val pairSlot: Int? = null,
 )
+
+internal fun collapsePairedEntries(entries: List<ChatHistoryEntry>): List<ChatHistoryEntry> {
+    val byId = entries.associateBy { it.id }
+    val seen = HashSet<String>(entries.size)
+    val result = ArrayList<ChatHistoryEntry>(entries.size)
+    for (entry in entries) {
+        if (!seen.add(entry.id)) continue
+        val partner = entry.pairedChatId?.let(byId::get)
+        if (partner != null && seen.add(partner.id)) {
+            val primary = if (partner.pairSlot == 0 && entry.pairSlot != 0) partner else entry
+            val other = if (primary.id == entry.id) partner else entry
+            result.add(
+                primary.copy(
+                    updatedAt = maxOf(primary.updatedAt, other.updatedAt),
+                    pending = primary.pending || other.pending,
+                    pairedChatId = other.id,
+                ),
+            )
+        } else {
+            result.add(entry)
+        }
+    }
+    return result.sortedByDescending { it.updatedAt }
+}
+
 data class SavedChat(
     val id: String,
     val updatedAt: Long,

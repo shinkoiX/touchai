@@ -3,6 +3,8 @@ package app.touchai.android
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.database.sqlite.SQLiteException
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,24 +54,43 @@ fun RequestLogScreen(store: RequestLogStore, onClose: () -> Unit) {
     var refresh by remember { mutableIntStateOf(0) }
     var detailText by remember { mutableStateOf<String?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
+    var choosingExportDates by rememberSaveable { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val json = remember { Json { prettyPrint = true } }
     val dateFormat = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM) }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val id = exportId
-        if (uri != null && id != null) scope.launch {
+    fun exportWriter(uri: Uri) = context.contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()
+        ?: throw IOException("The export file cannot be opened.")
+    fun saveExport(write: suspend () -> Int) {
+        scope.launch {
+            exporting = true
             try {
-                val record = store.readDetail(id)
-                withContext(Dispatchers.IO) {
-                    val output = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("The export file cannot be opened.")
-                    output.bufferedWriter().use { it.write(json.encodeToString(JsonObject.serializer(), record.json())) }
-                }
+                val count = withContext(Dispatchers.IO) { write() }
                 readError = null
+                Toast.makeText(context, "Exported $count ${if (count == 1) "log" else "logs"}", Toast.LENGTH_SHORT).show()
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { readError = "Could not export request log: ${error.message}" }
+            catch (error: Exception) { readError = "Could not export request logs: ${error.message}" }
+            finally { exporting = false }
         }
     }
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val id = exportId
+        exportId = null
+        if (uri != null && id != null) saveExport {
+            val record = store.readDetail(id)
+            exportWriter(uri).use { it.write(json.encodeToString(JsonObject.serializer(), record.json())) }
+            1
+        }
+    }
+    val exportLogs = rememberDateRangeExport("touchai-requests") { uri, range ->
+        saveExport { exportWriter(uri).use { writer -> store.writeExport(writer, range) } }
+    }
+    if (choosingExportDates) ExportDateRangeDialog(
+        dateLabel = "Requests started",
+        onDismiss = { choosingExportDates = false },
+        onExport = { range -> choosingExportDates = false; exportLogs(range) },
+    )
     LaunchedEffect(expanded, revision) {
         detailText = null
         expanded?.let { id ->
@@ -93,11 +114,12 @@ fun RequestLogScreen(store: RequestLogStore, onClose: () -> Unit) {
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         AppTopBar("Request logs", navigation = { AppIconButton(R.drawable.ic_back, "Back", onClose) }) {
+            AppIconButton(R.drawable.ic_download, "Export logs", { choosingExportDates = true }, enabled = entries.isNotEmpty() && !exporting)
             AppIconButton(R.drawable.ic_refresh, "Refresh", { refresh++ })
             AppIconButton(R.drawable.ic_delete, "Clear logs", { confirmClear = true }, enabled = entries.isNotEmpty())
         }
         AppDivider()
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (loading || exporting) LinearProgressIndicator(Modifier.fillMaxWidth())
         (readError ?: storageError)?.let { MessageBanner(it, error = true, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
         if (!loading && entries.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             Text("No requests yet", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -156,7 +178,10 @@ fun RequestLogScreen(store: RequestLogStore, onClose: () -> Unit) {
                             }
                             if (expanded == entry.id) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                    TextButton(onClick = { exportId = entry.id; export.launch("touchai-request-${entry.id}.json") }) {
+                                    TextButton(enabled = !exporting, onClick = {
+                                        exportId = entry.id
+                                        export.launch("touchai-request-${entry.id}.json")
+                                    }) {
                                         Text("Export log")
                                     }
                                 }

@@ -100,8 +100,8 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     val scope = rememberCoroutineScope()
     var loadingImage by remember { mutableStateOf(false) }
     var attachmentMenuOpen by remember { mutableStateOf(false) }
-    val exportHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) viewModel.exportHistory {
+    val exportHistory = rememberDateRangeExport("touchai-chat-history") { uri, range ->
+        viewModel.exportHistory(range) {
             context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("The export file cannot be opened.")
         }
     }
@@ -132,7 +132,7 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     }
     if (state.historyOpen) {
         ChatHistoryScreen(state, viewModel::setHistoryQuery, viewModel::openChat, viewModel::deleteChat, viewModel::newChat,
-            { viewModel.showHistory(true) }, { exportHistory.launch("touchai-chat-history.json") },
+            { viewModel.showHistory(true) }, exportHistory,
             { importHistory.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
             { viewModel.showHistory(false) })
         return

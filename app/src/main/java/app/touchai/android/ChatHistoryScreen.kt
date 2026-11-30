@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,7 +38,7 @@ fun ChatHistoryScreen(
     onDelete: (String) -> Unit,
     onNew: () -> Unit,
     onRefresh: () -> Unit,
-    onExport: () -> Unit,
+    onExport: (ExportDateRange?) -> Unit,
     onImport: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -47,10 +48,17 @@ fun ChatHistoryScreen(
     }
     var deleting by remember { mutableStateOf<ChatHistoryEntry?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+    var choosingExportDates by rememberSaveable { mutableStateOf(false) }
     val dateFormat = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
     val queryTerms = remember(state.historyQuery) { tokenizeSearchQuery(state.historyQuery) }
     val highlightColor = MaterialTheme.colorScheme.primary
     val busy = state.historyLoading || state.historySearching
+
+    if (choosingExportDates) ExportDateRangeDialog(
+        dateLabel = "Chats last updated",
+        onDismiss = { choosingExportDates = false },
+        onExport = { range -> choosingExportDates = false; onExport(range) },
+    )
 
     Column(
         Modifier
@@ -72,7 +80,7 @@ fun ChatHistoryScreen(
                     DropdownMenuItem(
                         text = { Text("Export history") },
                         enabled = state.historyEntries.isNotEmpty() || state.historyQuery.isNotBlank(),
-                        onClick = { menuOpen = false; onExport() },
+                        onClick = { menuOpen = false; choosingExportDates = true },
                     )
                     DropdownMenuItem(text = { Text("Import history") }, onClick = { menuOpen = false; onImport() })
                 }

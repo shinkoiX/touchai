@@ -10,9 +10,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 class ChatHistoryArchive(private val history: ChatHistoryRepository) {
-    suspend fun exportTo(output: OutputStream): Int = withContext(Dispatchers.IO) {
+    suspend fun exportTo(output: OutputStream, range: ExportDateRange? = null): Int = withContext(Dispatchers.IO) {
         output.bufferedWriter().use { writer ->
-            val entries = history.list()
+            val all = history.list()
+            val entries = if (range == null) all else {
+                val ids = collapsePairedEntries(all).filter { it.updatedAt in range }
+                    .flatMap { listOfNotNull(it.id, it.pairedChatId) }.toHashSet()
+                all.filter { it.id in ids }
+            }
             writer.append("{\"format\":\"touchai-chat-history\",\"chats\":[")
             entries.forEachIndexed { index, entry ->
                 val chat = history.load(entry.id)

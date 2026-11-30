@@ -2,6 +2,8 @@ package app.touchai.android
 
 import app.touchai.core.openai.*
 import java.io.ByteArrayOutputStream
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
@@ -16,6 +18,38 @@ class ChatHistoryArchiveTest {
         AiConfiguration(OpenAIModelConfig(apiKey = "never-export-this-secret", model = "test-model"), "Be concise"),
         answer = "Saved answer", reasoning = "Saved thought process", status = TurnStatus.Completed, citations = listOf(WebCitation("https://example.com", "Source")))
     private val chat = SavedChat("existing-chat", 1234, "explain", listOf(turn))
+
+    @Test fun dateRangeExportsWholeChatsByTheirDisplayedUpdateDate() = runTest {
+        val range = ExportDateRange.fromPicker(
+            Instant.parse("2026-03-07T00:00:00Z").toEpochMilli(),
+            Instant.parse("2026-03-08T00:00:00Z").toEpochMilli(),
+            ZoneId.of("America/New_York"),
+        )
+        val start = Instant.parse("2026-03-07T05:00:00Z").toEpochMilli()
+        val end = Instant.parse("2026-03-09T04:00:00Z").toEpochMilli()
+        assertEquals(ExportDateRange(start, end), range)
+        history.save(chat.copy(id = "before", updatedAt = start - 1))
+        history.save(chat.copy(id = "at-start", updatedAt = start))
+        history.save(chat.copy(id = "at-end", updatedAt = end))
+        history.save(chat.copy(id = "pair-a", updatedAt = start - 1, pairedChatId = "pair-b", pairSlot = 0))
+        history.save(chat.copy(id = "pair-b", updatedAt = end - 1, pairedChatId = "pair-a", pairSlot = 1))
+        history.save(chat.copy(id = "later-a", updatedAt = start, pairedChatId = "later-b", pairSlot = 0))
+        history.save(chat.copy(id = "later-b", updatedAt = end, pairedChatId = "later-a", pairSlot = 1))
+
+        val output = ByteArrayOutputStream()
+        assertEquals(3, ChatHistoryArchive(history).exportTo(output, range))
+        val chats = Json.parseToJsonElement(output.toString(Charsets.UTF_8)).jsonObject.getValue("chats").jsonArray
+        assertEquals(setOf("at-start", "pair-a", "pair-b"), chats.map { it.jsonObject.getValue("id").jsonPrimitive.content }.toSet())
+        val destination = MemoryChatHistoryRepository()
+        ChatHistoryArchive(destination).importFrom(output.toByteArray().inputStream()) {}
+        val pair = destination.chats.values.filter { it.pairedChatId != null }
+        assertEquals(2, pair.size)
+        assertTrue(pair.all { destination.chats.getValue(it.pairedChatId!!).pairedChatId == it.id })
+
+        val empty = ByteArrayOutputStream()
+        assertEquals(0, ChatHistoryArchive(history).exportTo(empty, ExportDateRange(0, 1)))
+        assertTrue(Json.parseToJsonElement(empty.toString(Charsets.UTF_8)).jsonObject.getValue("chats").jsonArray.isEmpty())
+    }
 
     @Test fun generatedImagesSurviveExportAndImport() = runTest {
         val generated = GeneratedImage("generated", image)

@@ -136,9 +136,10 @@ reopen and continue a conversation or delete it. **New chat** keeps previous cha
 history. Images appear inside sent messages; tap one to open a larger preview.
 Unsent drafts and attachments remain in memory only.
 
-In **Chat history → ⋮**, use **Export history** to save all chats and attached images
-as a JSON file through Android's file picker. **Import history** reads that file and
-adds independent copies without replacing existing chats. API keys are excluded.
+In **Chat history → ⋮**, use **Export history** to save all chats or choose a range of
+local dates by last update. The JSON file includes complete chats and attached images.
+Paired chats use the later update date and are exported together. **Import history**
+reads that file and adds independent copies without replacing existing chats. API keys are excluded.
 Retrying an imported turn uses a key from current settings only when the endpoint
 and API protocol match; configure that endpoint first if no matching key is available.
 
@@ -279,7 +280,9 @@ redacted; outgoing image payloads and request headers are not logged.
 Log summaries persist in a private on-device database, with full output in separate
 private files so large generated images do not exceed database cursor limits.
 Tap a record to inspect its summary or use **Export log** for the complete JSON,
-including image data. The displayed/copyable summary shortens large values; the
+including image data. **Export logs** in the toolbar saves a JSON array of all records
+or those started within a selected range of local dates, including the start and end dates.
+The displayed/copyable summary shortens large values; the
 stored output and export retain them in full. Older logs have no retroactive output.
 **Clear logs** removes both summaries and output files. **Load older** reveals earlier records. Requests
 interrupted by process termination are marked **Interrupted** on the next launch.

@@ -9,6 +9,7 @@ import app.touchai.core.openai.RequestLogRecord
 import app.touchai.core.openai.RequestLogSink
 import java.io.File
 import java.io.IOException
+import java.io.Writer
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.Dispatchers
@@ -83,10 +84,34 @@ class RequestLogStore(context: Context, name: String = "request_logs.db") : Requ
         mutex.withLock {
             helper.readableDatabase.query("requests", arrayOf("started_at", "record"), "id = ?", arrayOf(id), null, null, null).use { cursor ->
                 if (!cursor.moveToFirst()) throw IOException("The request log was deleted.")
-                val summary = Json.parseToJsonElement(cursor.getString(1)).jsonObject
-                val data = if (summary["hasOutput"]?.jsonPrimitive?.boolean == true)
-                    JsonObject(summary + ("output" to Json.parseToJsonElement(outputFile(id).readText()))) else summary
-                RequestLogRecord(id, cursor.getLong(0), data)
+                readRecordWithOutput(id, cursor.getLong(0), cursor.getString(1))
+            }
+        }
+    }
+
+    private fun readRecordWithOutput(id: String, startedAt: Long, record: String): RequestLogRecord {
+        val summary = Json.parseToJsonElement(record).jsonObject
+        val data = if (summary["hasOutput"]?.jsonPrimitive?.boolean == true)
+            JsonObject(summary + ("output" to Json.parseToJsonElement(outputFile(id).readText()))) else summary
+        return RequestLogRecord(id, startedAt, data)
+    }
+
+    suspend fun writeExport(writer: Writer, range: ExportDateRange?): Int = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val bounds = range?.let { arrayOf(it.startMillis.toString(), it.endExclusiveMillis.toString()) }
+            helper.readableDatabase.query("requests", arrayOf("id", "started_at", "record"),
+                if (bounds == null) null else "started_at >= ? AND started_at < ?", bounds,
+                null, null, "sequence DESC").use { cursor ->
+                writer.append('[')
+                var count = 0
+                while (cursor.moveToNext()) {
+                    if (count > 0) writer.append(',')
+                    val detail = readRecordWithOutput(cursor.getString(0), cursor.getLong(1), cursor.getString(2))
+                    writer.append(detail.json().toString())
+                    count++
+                }
+                writer.append(']')
+                count
             }
         }
     }
