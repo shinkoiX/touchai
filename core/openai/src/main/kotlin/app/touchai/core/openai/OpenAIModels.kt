@@ -53,6 +53,9 @@ data class OpenAIRequest(
     val resumeResponseId: String? = null,
     val connectionId: String? = null,
     val previousInteractionId: String? = null,
+    val responsesDeveloperMessage: String? = null,
+    /** Opening examples for a full Gemini input, separate from the user's chat history. */
+    val geminiExamples: List<ChatMessage> = emptyList(),
 )
 
 sealed interface OpenAIStreamEvent {
@@ -165,6 +168,12 @@ fun buildRequestBody(
             if (config.recoverResponses) put("background", true)
             if (request.instructions.isNotBlank()) put("instructions", request.instructions)
             putJsonArray("input") {
+                request.responsesDeveloperMessage?.let { text ->
+                    add(buildJsonObject {
+                        put("role", "developer")
+                        put("content", text)
+                    })
+                }
                 request.messages.forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)
                     if (message.images.isEmpty()) {
@@ -211,7 +220,7 @@ fun buildRequestBody(
             val inputMessages = if (prevId != null && request.messages.isNotEmpty()) {
                 listOf(request.messages.last())
             } else {
-                request.messages
+                request.geminiExamples + request.messages
             }
             putJsonArray("input") {
                 inputMessages.forEach { message -> add(buildJsonObject {

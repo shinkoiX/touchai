@@ -40,9 +40,11 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
             put("backgroundResponses", config.recoverResponses)
             request.resumeResponseId?.let { put("responseId", it) }
             put("instructions", request.instructions)
+            request.responsesDeveloperMessage?.let { put("developerMessage", it) }
             put("messageCount", request.messages.size)
             put("imageCount", request.messages.sumOf { it.images.size })
-            put("inputCharacters", request.instructions.length + request.messages.sumOf { it.text.length })
+            put("inputCharacters", request.instructions.length + request.responsesDeveloperMessage.orEmpty().length +
+                request.messages.sumOf { it.text.length })
             putJsonArray("messages") {
                 request.messages.forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)

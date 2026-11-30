@@ -44,6 +44,11 @@ class ActiveChatRequest internal constructor(chat: SavedChat) {
 
 private const val LINEAR_EXECUTION_KEY = "__linear__"
 
+private val geminiOpenUiExample = listOf(
+    ChatMessage(MessageRole.User, "Show the label \"Ready\"."),
+    ChatMessage(MessageRole.Assistant, "root = Col([Text(\"Ready\")])"),
+)
+
 /** Owns network work independently of activities and their view models. */
 class ChatRequestRunner(
     private val history: ChatHistoryRepository,
@@ -207,26 +212,16 @@ class ChatRequestRunner(
                 }
             } + turn.user
             execution.creationStarted = true
-            val openUiPrompt = if (turn.ai.openUi) openUiPromptProvider() else null
-            val effectiveInstructions = if (openUiPrompt != null) {
-                OpenUiAssets.mergeInstructions(
-                    userInstructions = turn.ai.instructions,
-                    openUiSystemPrompt = openUiPrompt,
-                    enabled = true,
-                    webSearchEnabled = turn.ai.api.webSearch,
-                )
-            } else {
-                turn.ai.instructions
-            }
             val previousInteractionId = if (purpose != RequestPurpose.Resume) {
                 resolveGeminiPreviousInteractionId(priorTurns, turn)
             } else {
                 null
             }
-            client.stream(turn.ai.api, OpenAIRequest(messages, effectiveInstructions, purpose, turn.presetName,
+            val request = OpenAIRequest(messages, turn.ai.instructions, purpose, turn.presetName,
                 resumeResponseId = if (purpose == RequestPurpose.Resume) turn.responseId else null,
                 connectionId = turn.ai.connectionId,
-                previousInteractionId = previousInteractionId)).collect { event ->
+                previousInteractionId = previousInteractionId)
+            client.stream(turn.ai.api, request.withOpenUiInstructions(turn.ai)).collect { event ->
                 when (event) {
                     is OpenAIStreamEvent.ThinkingStarted -> update(handle, nodeId) {
                         if (it.answer.isEmpty() && it.generatedImages.isEmpty()) it.copy(isThinking = true) else it
@@ -318,6 +313,24 @@ class ChatRequestRunner(
                     catch (error: Exception) { mutableError.value = "Could not save chat: ${error.message}" }
                 }
             }
+        }
+    }
+
+    private suspend fun OpenAIRequest.withOpenUiInstructions(ai: AiConfiguration): OpenAIRequest {
+        if (!ai.openUi) return this
+        val prompt = openUiPromptProvider() ?: return this
+        val protocol = ai.api.requestProtocol
+        val richUiInstructions = OpenUiAssets.mergeInstructions(
+            userInstructions = if (protocol == ApiProtocol.Responses) "" else instructions,
+            openUiSystemPrompt = prompt,
+            enabled = true,
+            webSearchEnabled = ai.api.webSearch,
+        )
+        return when (protocol) {
+            // GPT-6.2 appends top-level instructions after the last cacheable input.
+            ApiProtocol.Responses -> copy(responsesDeveloperMessage = richUiInstructions)
+            ApiProtocol.Gemini -> copy(instructions = richUiInstructions, geminiExamples = geminiOpenUiExample)
+            ApiProtocol.ChatCompletions -> copy(instructions = richUiInstructions)
         }
     }
 

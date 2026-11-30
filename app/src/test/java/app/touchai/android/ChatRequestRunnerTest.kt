@@ -1,6 +1,13 @@
 package app.touchai.android
 
 import app.touchai.core.openai.*
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
@@ -198,14 +205,13 @@ class ChatRequestRunnerTest {
         assertEquals("Stopped Gemini", handle.state.value.turns.last().answer)
     }
 
-    @Test fun openUiPromptFollowsEachTurnConfiguration() = runTest {
-        val sentInstructions = mutableListOf<String>()
+    @Test fun openUiPromptIsTheFirstResponsesDeveloperMessage() = runTest {
+        val bodies = mutableListOf<JsonObject>()
         val runner = ChatRequestRunner(
             history = history,
             client = object : ChatClient {
                 override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
-                    sentInstructions += request.instructions
-                    emit(OpenAIStreamEvent.TextDelta("OK"))
+                    bodies += buildRequestBody(config, request)
                     emit(OpenAIStreamEvent.Completed(JsonObject(emptyMap())))
                 }
             },
@@ -215,16 +221,87 @@ class ChatRequestRunnerTest {
             onIdle = {},
             openUiPromptProvider = { "OPENUI_SYSTEM_PROMPT" },
         )
-        runner.start(SavedChat("on", 1, null, listOf(
-            ChatTurn(ChatMessage(MessageRole.User, "Hi"), AiConfiguration(api, instructions = "Be brief.", openUi = true)),
-        )))
-        runner.start(SavedChat("off", 2, null, listOf(
-            ChatTurn(ChatMessage(MessageRole.User, "Hi"), AiConfiguration(api, instructions = "Be brief.", openUi = false)),
-        )))
-        advanceUntilIdle()
-        assertEquals(2, sentInstructions.size)
-        assertTrue(sentInstructions[0].contains("OPENUI_SYSTEM_PROMPT"))
-        assertTrue(sentInstructions[0].contains("Be brief."))
-        assertEquals("Be brief.", sentInstructions[1])
+        suspend fun send(ai: AiConfiguration): JsonObject {
+            val turns = listOf(
+                ChatTurn(ChatMessage(MessageRole.User, "Hi"), ai, answer = "Hello", status = TurnStatus.Completed),
+                ChatTurn(ChatMessage(MessageRole.User, "Continue"), ai),
+            )
+            runner.start(SavedChat("chat", 1, null, turns)).job.join()
+            return bodies.last()
+        }
+
+        val ai = AiConfiguration(api, instructions = "Be brief.", openUi = true)
+        val rich = send(ai)
+        val input = rich.getValue("input").jsonArray.map { it.jsonObject }
+        assertEquals(listOf("developer", "user", "assistant", "user"), input.map { it.getValue("role").jsonPrimitive.content })
+        val uiPrompt = input.first().getValue("content").jsonPrimitive.content
+        assertTrue(uiPrompt.startsWith("OPENUI_SYSTEM_PROMPT"))
+        assertTrue(uiPrompt.contains("Web Search First"))
+        assertFalse(uiPrompt.contains(ai.instructions))
+        assertEquals(ai.instructions, rich.getValue("instructions").jsonPrimitive.content)
+
+        val chatGpt = api.copy(authentication = AuthenticationMethod.ChatGpt, protocol = ApiProtocol.ChatCompletions)
+        val noPreset = send(ai.copy(api = chatGpt, instructions = ""))
+        assertEquals(rich["input"], noPreset["input"])
+        assertFalse(noPreset.containsKey("instructions"))
+
+        val plain = send(ai.copy(openUi = false))
+        assertEquals(input.drop(1), plain.getValue("input").jsonArray.toList())
+        assertEquals(ai.instructions, plain.getValue("instructions").jsonPrimitive.content)
+
+        val gemini = send(ai.copy(api = api.copy(protocol = ApiProtocol.Gemini)))
+        val chat = send(ai.copy(api = api.copy(protocol = ApiProtocol.ChatCompletions)))
+        val combined = "${uiPrompt}\n\n## User Additional Instructions\n${ai.instructions}"
+        assertEquals(combined, gemini.getValue("system_instruction").jsonPrimitive.content)
+        assertEquals(combined, chat.getValue("messages").jsonArray.first().jsonObject.getValue("content").jsonPrimitive.content)
+    }
+
+    @Test fun geminiRichUiExampleIsSentOnlyWithFullHistory() = runTest {
+        val bodies = mutableListOf<JsonObject>()
+        val engine = MockEngine { request ->
+            val body = Json.parseToJsonElement(request.body.toByteArray().decodeToString()).jsonObject
+            bodies += body
+            if (body["previous_interaction_id"] == JsonPrimitive("turn-2")) {
+                respond("""{"error":{"message":"Interaction not found"}}""", HttpStatusCode.NotFound)
+            } else {
+                val id = "turn-${bodies.size}"
+                val completed = """{"event_type":"interaction.completed","interaction":{"id":"$id","status":"completed","outputs":[{"type":"text","text":"Reply"}]}}"""
+                respond("data: $completed\n\n", headers = headersOf(HttpHeaders.ContentType, "text/event-stream"))
+            }
+        }
+        HttpClient(engine).use { http ->
+            val runner = ChatRequestRunner(history, OpenAIModel(http), { _, _ -> error("Unexpected cancellation") },
+                backgroundScope, {}, {}, openUiPromptProvider = { "OPENUI_SYSTEM_PROMPT" })
+            val ai = AiConfiguration(api.copy(baseUrl = GeminiBaseUrl, protocol = ApiProtocol.Gemini, backgroundResponses = false), openUi = true)
+            suspend fun send(text: String, previous: List<ChatTurn> = emptyList(), config: AiConfiguration = ai): List<ChatTurn> {
+                val turns = previous + ChatTurn(ChatMessage(MessageRole.User, text), config)
+                runner.start(SavedChat("chat", 1, null, turns)).job.join()
+                return history.load("chat").turns
+            }
+
+            val first = send("First")
+            val second = send("Second", first)
+            val recovered = send("Third", second)
+            send("Plain", config = ai.copy(openUi = false))
+
+            fun input(index: Int) = bodies[index].getValue("input").jsonArray.map { step ->
+                val value = step.jsonObject
+                value.getValue("type").jsonPrimitive.content to
+                    value.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+            }
+            val example = listOf("user_input" to "Show the label \"Ready\".", "model_output" to "root = Col([Text(\"Ready\")])")
+            val firstInput = example + ("user_input" to "First")
+            assertEquals(firstInput, input(0))
+            assertEquals(JsonPrimitive("turn-1"), bodies[1]["previous_interaction_id"])
+            assertEquals(listOf("user_input" to "Second"), input(1))
+            assertEquals(JsonPrimitive("turn-2"), bodies[2]["previous_interaction_id"])
+            assertEquals(listOf("user_input" to "Third"), input(2))
+            assertNull(bodies[3]["previous_interaction_id"])
+            assertEquals(firstInput + listOf("model_output" to "Reply", "user_input" to "Second",
+                "model_output" to "Reply", "user_input" to "Third"), input(3))
+            assertEquals(listOf("user_input" to "Plain"), input(4))
+            assertEquals(listOf("First", "Second", "Third"), recovered.map { it.user.text })
+            assertEquals(listOf("Reply", "Reply", "Reply"), recovered.map { it.answer })
+        }
     }
 }
