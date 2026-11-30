@@ -70,8 +70,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.touchai.core.markdown.StreamingMarkdown
 import app.touchai.core.markdown.applyHighlightSpans
@@ -81,6 +79,7 @@ import app.touchai.core.openai.OpenAIImage
 import app.touchai.core.openai.wireServiceTier
 import app.touchai.core.openui.OpenUiDetector
 import app.touchai.core.openui.OpenUiMessage
+import app.touchai.core.openui.ImagePreviewDialog
 import kotlinx.serialization.json.JsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1040,24 +1039,22 @@ private fun SentImage(image: OpenAIImage, description: String = "Attached image"
         }
     }
     imageError?.let { MessageBanner(it, error = true) }
-    if (expanded) Dialog(onDismissRequest = { expanded = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    if (expanded) ImagePreviewDialog(onDismissRequest = { expanded = false }) { dismiss ->
         val fullImage by produceState(preview, image) {
             try { value = ImageProcessor.decode(image, 4096) }
             catch (error: CancellationException) { throw error }
             catch (_: Exception) { imageError = "Could not decode the image."; expanded = false }
         }
-        Surface(Modifier.fillMaxSize(), color = Color.Black) {
-            Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                fullImage?.let { bitmap -> Image(remember(bitmap) { bitmap.asImageBitmap() }, "$description preview",
-                    Modifier.fillMaxSize().padding(16.dp), contentScale = ContentScale.Fit) }
-                Row(Modifier.align(Alignment.TopEnd)) {
-                    IconButton(onClick = save, enabled = !saving) {
-                        if (saving) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                        else AppIcon(R.drawable.ic_download, "Save picture", tint = Color.White)
-                    }
-                    IconButton(onClick = { expanded = false }) {
-                        AppIcon(R.drawable.ic_close, "Close image", tint = Color.White)
-                    }
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            fullImage?.let { bitmap -> Image(remember(bitmap) { bitmap.asImageBitmap() }, "$description preview",
+                Modifier.fillMaxSize().padding(16.dp), contentScale = ContentScale.Fit) }
+            Row(Modifier.align(Alignment.TopEnd)) {
+                IconButton(onClick = save, enabled = !saving) {
+                    if (saving) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                    else AppIcon(R.drawable.ic_download, "Save picture", tint = Color.White)
+                }
+                IconButton(onClick = dismiss) {
+                    AppIcon(R.drawable.ic_close, "Close image", tint = Color.White)
                 }
             }
         }

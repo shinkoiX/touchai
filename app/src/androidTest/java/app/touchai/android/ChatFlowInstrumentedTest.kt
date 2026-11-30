@@ -6,6 +6,8 @@ import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.touchai.core.openai.*
@@ -226,8 +228,25 @@ class ChatFlowInstrumentedTest {
         compose.waitUntil(5_000) { !viewModel.uiState.value.isStreaming }
         compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("Generated image").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Generated image").performClick()
-        compose.onNodeWithContentDescription("Generated image preview").assertExists()
-        compose.onNodeWithContentDescription("Close image").performClick()
+        val preview = compose.onNodeWithContentDescription("Generated image preview")
+        val dialog = compose.onNode(isDialog())
+        val restingTop = preview.fetchSemanticsNode().boundsInRoot.top
+        compose.mainClock.autoAdvance = false
+        dialog.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 48.dp.toPx()))
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertTrue(preview.fetchSemanticsNode().boundsInRoot.top > restingTop)
+        dialog.performTouchInput { up() }
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(restingTop, preview.fetchSemanticsNode().boundsInRoot.top, 1f)
+        dialog.performTouchInput { swipeUp() }
+        compose.mainClock.advanceTimeBy(80)
+        dialog.assertExists()
+        compose.mainClock.advanceTimeBy(300)
+        compose.mainClock.autoAdvance = true
+        compose.onNode(isDialog()).assertDoesNotExist()
         compose.onNodeWithContentDescription("New chat").performClick()
         compose.waitUntil(5_000) { viewModel.uiState.value.ready }
         compose.onNodeWithContentDescription("Chat history").performClick()
@@ -236,6 +255,29 @@ class ChatFlowInstrumentedTest {
         compose.waitUntil(5_000) { !viewModel.uiState.value.historyOpen }
         compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("Generated image").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(image, viewModel.uiState.value.turns.single().generatedImages.single().image)
+    }
+
+    @Test fun richUiImageDismissesOnVerticalSwipeAndTap() {
+        setup(attachScreenshots = false)
+        val image = runBlocking {
+            ImageProcessor.prepare(Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888), ImageCrop.Full, ImageQuality.Original).input
+        }
+        compose.onNode(hasSetTextAction()).performTextReplacement("Show a picture")
+        compose.onNodeWithContentDescription("Send").performClick()
+        compose.waitUntil(5_000) { request != null }
+        events.trySend(OpenAIStreamEvent.TextDelta("""root = Col([Image("${image.url}", "Preview test")])"""))
+        events.trySend(OpenAIStreamEvent.Completed(JsonObject(emptyMap())))
+        events.close()
+        val thumbnail = compose.onNodeWithContentDescription("Preview test")
+        compose.waitUntil(10_000) { compose.onAllNodesWithContentDescription("Preview test").fetchSemanticsNodes().isNotEmpty() }
+        thumbnail.performClick()
+        val dialog = compose.onNode(isDialog())
+        dialog.performTouchInput { swipeLeft() }
+        dialog.assertExists().performTouchInput { swipeDown() }
+        dialog.assertDoesNotExist()
+        thumbnail.performClick()
+        dialog.performTouchInput { click(center) }
+        dialog.assertDoesNotExist()
     }
 
     @Test fun screenshotCanBeAddedRemovedAndAddedAgainWithoutRecapturing() {
@@ -348,6 +390,9 @@ class ChatFlowInstrumentedTest {
         compose.waitUntil(5_000) { request != null }
         compose.onNodeWithContentDescription("Attached image").assertExists().performClick()
         compose.onNodeWithContentDescription("Attached image preview").assertExists()
+        compose.onNodeWithContentDescription("Attached image preview").performTouchInput { swipeDown() }
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Attached image").performClick()
         compose.onNodeWithContentDescription("Close image").performClick()
         assertEquals(custom.api, configuration)
         val bytes = Base64.getDecoder().decode(request!!.messages.last().images.single().url.substringAfter(','))

@@ -73,8 +73,6 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import coil3.compose.SubcomposeAsyncImage
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -134,22 +132,17 @@ internal fun OpenUiImage(element: OpenUiElement, modifier: Modifier = Modifier) 
     }
 
     if (zoomed && src.isNotBlank()) {
-        Dialog(
+        ImagePreviewDialog(
             onDismissRequest = { zoomed = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Surface(
-                modifier = Modifier.fillMaxSize().clickable { zoomed = false },
-                color = Color.Black.copy(alpha = 0.94f),
-            ) {
-                Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                    SubcomposeAsyncImage(
-                        model = src,
-                        contentDescription = alt.ifBlank { "Image preview" },
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
+            backdrop = Color.Black.copy(alpha = 0.94f),
+        ) { dismiss ->
+            Box(modifier = Modifier.fillMaxSize().clickable(onClick = dismiss).padding(16.dp), contentAlignment = Alignment.Center) {
+                SubcomposeAsyncImage(
+                    model = src,
+                    contentDescription = alt.ifBlank { "Image preview" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
