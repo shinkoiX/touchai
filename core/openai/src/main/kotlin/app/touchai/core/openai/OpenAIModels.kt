@@ -52,6 +52,7 @@ data class OpenAIRequest(
     val presetName: String? = null,
     val resumeResponseId: String? = null,
     val connectionId: String? = null,
+    val previousInteractionId: String? = null,
 )
 
 sealed interface OpenAIStreamEvent {
@@ -198,12 +199,22 @@ fun buildRequestBody(
             if (config.webSearch) putJsonArray("tools") { add(buildJsonObject { put("type", "web_search") }) }
         }
         ApiProtocol.Gemini -> {
-            // Stateless by default; background recovery opts into server-side interaction storage.
-            put("store", config.recoverResponses)
+            // Store interactions server-side (Interactions API default) so multi-turn chats can chain
+            // via previous_interaction_id and keep thoughts/grounding state in Google's implicit cache.
+            put("store", true)
             if (config.recoverResponses) put("background", true)
+            val prevId = request.previousInteractionId?.trim()?.takeIf(String::isNotEmpty)
+            if (prevId != null && request.messages.isNotEmpty()) {
+                put("previous_interaction_id", prevId)
+            }
             if (request.instructions.isNotBlank()) put("system_instruction", request.instructions)
+            val inputMessages = if (prevId != null && request.messages.isNotEmpty()) {
+                listOf(request.messages.last())
+            } else {
+                request.messages
+            }
             putJsonArray("input") {
-                request.messages.forEach { message -> add(buildJsonObject {
+                inputMessages.forEach { message -> add(buildJsonObject {
                     put("type", if (message.role == MessageRole.User) "user_input" else "model_output")
                     putJsonArray("content") {
                         if (message.text.isNotBlank() || message.images.isEmpty()) add(buildJsonObject {

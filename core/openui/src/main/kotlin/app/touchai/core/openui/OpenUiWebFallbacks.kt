@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,12 +28,15 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Local lightweight WebView fallbacks matching ChatGPT Android's hybrid strategy:
  * only Math (LaTeX) and HtmlView (interactive canvas/games) use a scoped WebView;
  * all prose, cards, lists, SVG diagrams, charts, and inputs remain 100% native Compose.
  */
+
+private const val KATEX_BASE_URL = "file:///android_asset/openui/katex/"
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -42,69 +46,132 @@ internal fun OpenUiMath(element: OpenUiElement, modifier: Modifier = Modifier) {
     val inline = element.props.boolProp("inline") == true
     val scheme = MaterialTheme.colorScheme
     val fgHex = String.format("#%06X", 0xFFFFFF and scheme.onSurface.toArgb())
-    var measuredHeightDp by remember(tex) { mutableIntStateOf(if (inline) 28 else 48) }
+    var measuredHeightDp by remember(tex, inline) { mutableIntStateOf(if (inline) 28 else 52) }
+    var measuredWidthDp by remember(tex, inline) { mutableIntStateOf(if (inline) 120 else 320) }
 
-    val escapedTex = remember(tex) {
-        tex.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$").replace("</script>", "<\\/script>")
+    val texJson = remember(tex) {
+        JsonPrimitive(tex).toString().replace("</", "<\\/")
     }
     val escapedFallback = remember(tex) {
         tex.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     }
-    val html = remember(escapedTex, fgHex, inline) {
+    val html = remember(texJson, fgHex, inline) {
         """
         <!doctype html>
         <html>
         <head>
+        <meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+        <link rel="stylesheet" href="katex.min.css">
         <style>
-          html, body { margin:0; padding:${if (inline) "2px 4px" else "6px 4px"}; background:transparent; color:$fgHex; font-family:serif; overflow-x:auto; }
-          #math { font-size:${if (inline) "15px" else "17px"}; text-align:${if (inline) "left" else "center"}; }
-          .fallback { font-family:monospace; font-size:14px; }
+          html, body {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            color: $fgHex;
+            overflow-x: auto;
+            overflow-y: hidden;
+          }
+          body {
+            padding: ${if (inline) "2px 4px" else "6px 4px"};
+          }
+          #math {
+            font-size: ${if (inline) "15px" else "17px"};
+            text-align: ${if (inline) "left" else "center"};
+            display: ${if (inline) "inline-block" else "block"};
+            white-space: ${if (inline) "nowrap" else "normal"};
+          }
+          .katex-display {
+            margin: 0.25em 0 !important;
+          }
+          .fallback {
+            font-family: monospace;
+            font-size: 14px;
+          }
         </style>
         </head>
         <body>
           <div id="math" class="fallback">$escapedFallback</div>
-          <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" onload="renderMath()" onerror="reportHeight()"></script>
+          <script src="katex.min.js"></script>
           <script>
-            function reportHeight() {
-              if (window.TouchAiBridge) {
-                window.TouchAiBridge.onHeight(Math.ceil(document.body.scrollHeight));
-              }
-            }
-            function renderMath() {
-              try {
+            (function() {
+              function reportSize() {
+                if (!window.TouchAiBridge) return;
                 var el = document.getElementById('math');
-                el.className = '';
-                katex.render(`$escapedTex`, el, { displayMode: ${!inline}, throwOnError: false });
-              } catch (e) {}
-              reportHeight();
-            }
-            window.addEventListener('load', reportHeight);
+                var rect = el ? el.getBoundingClientRect() : null;
+                var h = Math.ceil(Math.max(
+                  document.body ? document.body.scrollHeight : 0,
+                  rect ? rect.height + ${if (inline) 6 else 14} : 0
+                ));
+                var w = Math.ceil(Math.max(
+                  el ? el.scrollWidth + 10 : 0,
+                  rect ? rect.width + 10 : 0
+                ));
+                window.TouchAiBridge.onSize(w, h);
+              }
+              function renderMath() {
+                try {
+                  if (typeof katex !== 'undefined') {
+                    var el = document.getElementById('math');
+                    el.className = '';
+                    katex.render($texJson, el, {
+                      displayMode: ${!inline},
+                      throwOnError: false,
+                      strict: "ignore"
+                    });
+                  }
+                } catch (e) {}
+                reportSize();
+              }
+              renderMath();
+              if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(reportSize);
+              }
+              window.addEventListener('load', reportSize);
+              setTimeout(reportSize, 80);
+              if (typeof ResizeObserver !== 'undefined' && document.body) {
+                new ResizeObserver(reportSize).observe(document.body);
+              }
+            })();
           </script>
         </body>
         </html>
         """.trimIndent()
     }
 
+    val sizeModifier = if (inline) {
+        modifier
+            .width(measuredWidthDp.coerceIn(28, 340).dp)
+            .height(measuredHeightDp.coerceIn(24, 140).dp)
+    } else {
+        modifier
+            .fillMaxWidth()
+            .height(measuredHeightDp.coerceIn(30, 360).dp)
+    }
+
     AndroidView(
-        modifier = modifier.fillMaxWidth().height(measuredHeightDp.coerceIn(24, 320).dp),
+        modifier = sizeModifier,
         factory = { ctx ->
             WebView(ctx).apply {
                 setBackgroundColor(AndroidColor.TRANSPARENT)
                 isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
                 settings.apply {
                     javaScriptEnabled = true
-                    allowFileAccess = false
+                    allowFileAccess = true
                     allowContentAccess = false
                     domStorageEnabled = false
-                    cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    blockNetworkLoads = true
+                    cacheMode = WebSettings.LOAD_NO_CACHE
                 }
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
-                        fun onHeight(px: Int) {
-                            post { measuredHeightDp = px.coerceIn(24, 320) }
+                        fun onSize(widthDp: Int, heightDp: Int) {
+                            post {
+                                if (heightDp > 0) measuredHeightDp = heightDp.coerceIn(24, 360)
+                                if (widthDp > 0) measuredWidthDp = widthDp.coerceIn(28, 340)
+                            }
                         }
                     },
                     "TouchAiBridge",
@@ -117,7 +184,7 @@ internal fun OpenUiMath(element: OpenUiElement, modifier: Modifier = Modifier) {
         update = { webView ->
             if (webView.tag != html) {
                 webView.tag = html
-                webView.loadDataWithBaseURL("https://cdn.jsdelivr.net/", html, "text/html", "utf-8", null)
+                webView.loadDataWithBaseURL(KATEX_BASE_URL, html, "text/html", "utf-8", null)
             }
         },
     )

@@ -40,7 +40,8 @@ class GeminiProtocolTest {
             ChatMessage(MessageRole.User, "Why?"),
         ), "Be brief."))
         assertEquals("gemini-test", body.getValue("model").jsonPrimitive.content)
-        assertEquals(false, body.getValue("store").jsonPrimitive.boolean)
+        assertEquals(true, body.getValue("store").jsonPrimitive.boolean)
+        assertFalse(body.containsKey("background"))
         assertEquals("Be brief.", body.getValue("system_instruction").jsonPrimitive.content)
         assertEquals("low", body.getValue("generation_config").jsonObject.getValue("thinking_level").jsonPrimitive.content)
         assertEquals("auto", body.getValue("generation_config").jsonObject.getValue("thinking_summaries").jsonPrimitive.content)
@@ -152,5 +153,48 @@ class GeminiProtocolTest {
         assertEquals("/v1beta/interactions/int_saved/cancel", cancelReq.path)
         assertEquals("test-only-key", cancelReq.getHeader("x-goog-api-key"))
         assertNull(cancelReq.getHeader("Authorization"))
+    }
+
+    @Test fun geminiPreviousInteractionIdSendsOnlyNewTurnAndFallsBackOn404() = runBlocking {
+        val messages = listOf(
+            ChatMessage(MessageRole.User, "First"),
+            ChatMessage(MessageRole.Assistant, "Reply"),
+            ChatMessage(MessageRole.User, "Follow-up"),
+        )
+        val chainedBody = buildRequestBody(
+            config(),
+            OpenAIRequest(messages, "Sys", previousInteractionId = "int_prev"),
+        )
+        assertEquals("int_prev", chainedBody.getValue("previous_interaction_id").jsonPrimitive.content)
+        assertEquals(1, chainedBody.getValue("input").jsonArray.size)
+        assertEquals(
+            "Follow-up",
+            chainedBody.getValue("input").jsonArray.single().jsonObject
+                .getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content,
+        )
+        assertEquals("Sys", chainedBody.getValue("system_instruction").jsonPrimitive.content)
+
+        // First call with expired interaction ID gets 404 -> transparent stateless retry with full history
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"code":404,"message":"Interaction not found"}}"""))
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+            event("interaction.created", """{"interaction":{"id":"int_new","status":"in_progress"},"event_type":"interaction.created"}""") +
+                event("step.delta", """{"index":0,"delta":{"type":"text","text":"Recovered"},"event_type":"step.delta"}""") +
+                event("interaction.completed", """{"interaction":{"id":"int_new","status":"completed","outputs":[{"type":"text","text":"Recovered"}]},"event_type":"interaction.completed"}""") +
+                "event: done\ndata: [DONE]\n\n",
+        ))
+        val events = OpenAIModel(http).stream(
+            config(),
+            OpenAIRequest(messages, "Sys", previousInteractionId = "int_expired"),
+        ).toList()
+        assertEquals("Recovered", events.filterIsInstance<OpenAIStreamEvent.TextDelta>().joinToString("") { it.text })
+        assertEquals(listOf("int_new"), events.filterIsInstance<OpenAIStreamEvent.ResponseCheckpoint>().map { it.id })
+
+        val req1 = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        assertEquals("int_expired", req1.getValue("previous_interaction_id").jsonPrimitive.content)
+        assertEquals(1, req1.getValue("input").jsonArray.size)
+
+        val req2 = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        assertFalse(req2.containsKey("previous_interaction_id"))
+        assertEquals(3, req2.getValue("input").jsonArray.size)
     }
 }

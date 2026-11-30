@@ -36,17 +36,15 @@ object OpenUiAssets {
     ): String {
         if (!enabled) return userInstructions
         val trimmedUser = userInstructions.trim()
+        // Keep the large OpenUI system prompt + layout hint at byte 0 so prompt-cache prefixes
+        // stay identical regardless of webSearch toggle or per-preset user instructions.
         return buildString {
-            if (webSearchEnabled) {
-                append(WEB_SEARCH_PRIORITY_PREAMBLE)
-                append("\n\n")
-            }
             append(openUiSystemPrompt.trimEnd())
             append("\n\n")
             append(EDITORIAL_LAYOUT_STYLE_HINT)
             if (webSearchEnabled) {
                 append("\n\n")
-                append(WEB_SEARCH_PRIORITY_REMINDER)
+                append(WEB_SEARCH_PRIORITY_PREAMBLE)
             }
             if (trimmedUser.isNotEmpty()) {
                 append("\n\n## User Additional Instructions\n")
@@ -67,8 +65,4 @@ object OpenUiAssets {
         "- Reserve Card strictly for a distinct interactive tool, summary callout, or form group.\n" +
         "- Do NOT overuse SegmentedControl or tabs to hide parallel content. When explaining 2-4 parallel categories, branches, subtypes, or comparisons (e.g., two lineages, pros and cons, options), display ALL sections directly in the reading flow separated by headings and Divider() so the reader can scan everything naturally without tapping tabs.\n" +
         "- Only use SegmentedControl when switching live parameters, units, or genuinely mutually exclusive modes of an interactive tool."
-
-    private const val WEB_SEARCH_PRIORITY_REMINDER =
-        "## Reminder Before Answering\n" +
-        "- Remember: call web search FIRST whenever external facts, up-to-date data, or real image URLs help answer the request; then emit pure valid openui-lang."
 }

@@ -46,10 +46,43 @@ class OpenUiEngineTest {
         assertTrue(merged.startsWith("PROMPT"))
         assertTrue(merged.contains("Answer in Chinese."))
 
+        // Prefix up to the OpenUI prompt + layout hint must remain identical when webSearch toggles
+        // so Gemini/OpenAI prompt caching hits across webSearch settings.
         val withSearch = OpenUiAssets.mergeInstructions("Answer in Chinese.", "PROMPT", enabled = true, webSearchEnabled = true)
-        assertTrue(withSearch.startsWith("## Priority Tool Rule: Web Search First"))
-        assertTrue(withSearch.contains("PROMPT"))
-        assertTrue(withSearch.contains("## Reminder Before Answering"))
+        assertTrue(withSearch.startsWith(bare))
+        assertTrue(withSearch.contains("## Priority Tool Rule: Web Search First"))
+        assertTrue(withSearch.contains("Answer in Chinese."))
+    }
+
+    @Test
+    fun splitDisplayMathSegmentsExtractsLatexBlocks() {
+        assertNull(splitDisplayMathSegments("Plain text without math"))
+        val segs = requireNotNull(splitDisplayMathSegments("Formula:\n\$\$E = mc^2\$\$\nDone"))
+        assertEquals(3, segs.size)
+        assertEquals(false to "Formula:", segs[0])
+        assertEquals(true to "E = mc^2", segs[1])
+        assertEquals(false to "Done", segs[2])
+    }
+
+    @Test
+    fun quickJsParsesUnicodeObjectKeysInCharts() = runTest {
+        val engine = OpenUiEngine(bundleProvider = ::loadBundleFromProjectAssets)
+        try {
+            val program = """
+                root = Col([perfChart])
+                perfChart = Chart("bar", perfData, "model", ["文本得分", "视觉得分"], null, false, 230)
+                perfData = [{model: "d3 (初代)", 文本得分: 66.3, 视觉得分: 71.3}, {model: "d3-turbo", 文本得分: 67.3, 视觉得分: 72.5}]
+            """.trimIndent()
+            val result = engine.pushText("cjk_chart", program)
+            assertNull(result.error)
+            val chart = result.root!!.props.elementListProp("children").single()
+            val row0 = chart.props.arrayProp("data")!!.first() as kotlinx.serialization.json.JsonObject
+            assertEquals("66.3", (row0["文本得分"] as JsonPrimitive).content)
+            assertEquals("71.3", (row0["视觉得分"] as JsonPrimitive).content)
+            engine.disposeSession("cjk_chart")
+        } finally {
+            engine.close()
+        }
     }
 
     @Test

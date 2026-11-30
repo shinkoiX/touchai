@@ -218,9 +218,15 @@ class ChatRequestRunner(
             } else {
                 turn.ai.instructions
             }
+            val previousInteractionId = if (purpose != RequestPurpose.Resume) {
+                resolveGeminiPreviousInteractionId(priorTurns, turn)
+            } else {
+                null
+            }
             client.stream(turn.ai.api, OpenAIRequest(messages, effectiveInstructions, purpose, turn.presetName,
                 resumeResponseId = if (purpose == RequestPurpose.Resume) turn.responseId else null,
-                connectionId = turn.ai.connectionId)).collect { event ->
+                connectionId = turn.ai.connectionId,
+                previousInteractionId = previousInteractionId)).collect { event ->
                 when (event) {
                     is OpenAIStreamEvent.ThinkingStarted -> update(handle, nodeId) {
                         if (it.answer.isEmpty() && it.generatedImages.isEmpty()) it.copy(isThinking = true) else it
@@ -420,4 +426,25 @@ class ChatRequestRunner(
         catch (error: CancellationException) { throw error }
         catch (error: Exception) { mutableError.value = "Could not save request progress: ${error.message}" }
     }
+}
+
+internal fun resolveGeminiPreviousInteractionId(
+    priorTurns: List<ChatTurn>,
+    currentTurn: ChatTurn,
+): String? {
+    val curApi = currentTurn.ai.api
+    if (curApi.requestProtocol != ApiProtocol.Gemini) return null
+    if (priorTurns.isEmpty() || priorTurns.any { it.status != TurnStatus.Completed }) return null
+    val prev = priorTurns.last()
+    val prevId = prev.responseId?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    if (prev.generatedImages.isNotEmpty()) return null
+    val prevApi = prev.ai.api
+    if (prevApi.requestProtocol != ApiProtocol.Gemini) return null
+    if (prevApi.baseUrl.trimEnd('/') != curApi.baseUrl.trimEnd('/')) return null
+    if (geminiModelId(prevApi.model) != geminiModelId(curApi.model)) return null
+    if (prev.ai.openUi != currentTurn.ai.openUi) return null
+    if (prev.ai.instructions != currentTurn.ai.instructions) return null
+    if (prevApi.webSearch != curApi.webSearch) return null
+    if (prev.ai.connectionId != currentTurn.ai.connectionId) return null
+    return prevId
 }

@@ -155,6 +155,28 @@ internal fun OpenUiText(
     }
 
     val str = (raw as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val mathSegments = remember(str) { splitDisplayMathSegments(str) }
+    if (mathSegments != null) {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            mathSegments.forEach { (isMath, content) ->
+                if (isMath) {
+                    OpenUiMath(
+                        element = OpenUiElement(
+                            typeName = "Math",
+                            props = kotlinx.serialization.json.buildJsonObject {
+                                put("tex", JsonPrimitive(content))
+                                put("inline", JsonPrimitive(false))
+                            },
+                        ),
+                    )
+                } else if (content.isNotBlank()) {
+                    val annotated = remember(content, scheme) { parseInlineMarkdown(content, scheme) }
+                    Text(text = annotated, style = baseStyle)
+                }
+            }
+        }
+        return
+    }
     val annotated = remember(str, scheme) { parseInlineMarkdown(str, scheme) }
     Text(
         text = annotated,
@@ -163,6 +185,28 @@ internal fun OpenUiText(
         overflow = if (maxLines < Int.MAX_VALUE) TextOverflow.Ellipsis else TextOverflow.Clip,
         modifier = modifier,
     )
+}
+
+private val DisplayMathRegex = Regex("""\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]""")
+
+internal fun splitDisplayMathSegments(text: String): List<Pair<Boolean, String>>? {
+    if (!text.contains("$$") && !text.contains("\\[")) return null
+    val matches = DisplayMathRegex.findAll(text).toList()
+    if (matches.isEmpty()) return null
+    val out = mutableListOf<Pair<Boolean, String>>()
+    var cursor = 0
+    for (match in matches) {
+        if (match.range.first > cursor) {
+            out.add(false to text.substring(cursor, match.range.first).trim())
+        }
+        val tex = (match.groups[1]?.value ?: match.groups[2]?.value).orEmpty().trim()
+        if (tex.isNotEmpty()) out.add(true to tex)
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        out.add(false to text.substring(cursor).trim())
+    }
+    return out.takeIf { it.any { seg -> seg.first } }
 }
 
 internal fun parseInlineMarkdown(text: String, scheme: androidx.compose.material3.ColorScheme): AnnotatedString {

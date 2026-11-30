@@ -46,6 +46,7 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         val originalEffort = config.reasoningEffort?.trim()?.takeIf(String::isNotEmpty)
         val originalTier = config.serviceTier?.trim()?.takeIf(String::isNotEmpty)
         var currentConfig = config.copy(reasoningEffort = originalEffort, serviceTier = originalTier)
+        var currentRequest = request
         var includeSummary = true
         var includeStreamUsage = true
         val triedEfforts = linkedSetOf<String?>(originalEffort?.lowercase())
@@ -54,12 +55,15 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         val maxAttempts = 8
         while (attempts < maxAttempts) {
             attempts++
-            val bodyWithSummary = buildRequestBody(currentConfig, request, includeReasoningSummary = includeSummary, includeStreamUsage = includeStreamUsage)
-            val bodyWithoutSummary = buildRequestBody(currentConfig, request, includeReasoningSummary = false, includeStreamUsage = includeStreamUsage)
+            val bodyWithSummary = buildRequestBody(currentConfig, currentRequest, includeReasoningSummary = includeSummary, includeStreamUsage = includeStreamUsage)
+            val bodyWithoutSummary = buildRequestBody(currentConfig, currentRequest, includeReasoningSummary = false, includeStreamUsage = includeStreamUsage)
             val allowSummaryFallback = includeSummary && bodyWithSummary != bodyWithoutSummary && attempts < maxAttempts
             val allowStreamUsageFallback = includeStreamUsage && currentConfig.requestProtocol == ApiProtocol.ChatCompletions && attempts < maxAttempts
+            val allowPreviousInteractionFallback = currentConfig.requestProtocol == ApiProtocol.Gemini &&
+                !currentRequest.previousInteractionId.isNullOrBlank() && attempts < maxAttempts
             var rejectedSummary = false
             var rejectedStreamUsage = false
+            var rejectedPreviousInteraction = false
             var rejectedEffortBody: String? = null
             var rejectedTierBody: String? = null
             streamWithBody(
@@ -67,6 +71,7 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                 requestBody = bodyWithSummary,
                 allowSummaryFallback = allowSummaryFallback,
                 allowStreamUsageFallback = allowStreamUsageFallback,
+                allowPreviousInteractionFallback = allowPreviousInteractionFallback,
                 allowEffortFallback = currentConfig.reasoningEffort != null && attempts < maxAttempts,
                 allowServiceTierFallback = currentConfig.authentication != AuthenticationMethod.ChatGpt &&
                     wireServiceTier(currentConfig.requestProtocol, currentConfig.serviceTier) != null && attempts < maxAttempts,
@@ -81,10 +86,15 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                 },
                 onSummaryRejected = { rejectedSummary = true },
                 onStreamUsageRejected = { rejectedStreamUsage = true },
+                onPreviousInteractionRejected = { rejectedPreviousInteraction = true },
                 onEffortRejected = { rejectedEffortBody = it },
                 onServiceTierRejected = { rejectedTierBody = it },
                 onCheckpoint = onCheckpoint,
             )
+            if (rejectedPreviousInteraction) {
+                currentRequest = currentRequest.copy(previousInteractionId = null)
+                continue
+            }
             if (rejectedStreamUsage) {
                 includeStreamUsage = false
                 continue
@@ -126,11 +136,13 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         requestBody: JsonObject,
         allowSummaryFallback: Boolean,
         allowStreamUsageFallback: Boolean,
+        allowPreviousInteractionFallback: Boolean,
         allowEffortFallback: Boolean,
         allowServiceTierFallback: Boolean,
         onConnected: suspend () -> Unit,
         onSummaryRejected: () -> Unit,
         onStreamUsageRejected: () -> Unit,
+        onPreviousInteractionRejected: () -> Unit,
         onEffortRejected: (String) -> Unit,
         onServiceTierRejected: (String) -> Unit,
         onCheckpoint: (String) -> Unit,
@@ -145,6 +157,13 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         }.execute { response ->
             if (!response.status.isSuccess()) {
                 val body = response.bodyAsText()
+                if (allowPreviousInteractionFallback &&
+                    (response.status == HttpStatusCode.NotFound ||
+                        (response.status == HttpStatusCode.BadRequest && isPreviousInteractionRejected(body)))
+                ) {
+                    onPreviousInteractionRejected()
+                    return@execute
+                }
                 if (response.status == HttpStatusCode.BadRequest) {
                     if (allowStreamUsageFallback && isStreamOptionsRejected(config, body)) {
                         onStreamUsageRejected()
@@ -211,6 +230,10 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                     }
                     val decoded = decodeStreamPayload(config.requestProtocol, payload, event.name)
                     if (decoded.failure != null && !streamAccepted) {
+                        if (allowPreviousInteractionFallback && isPreviousInteractionRejected(event.data)) {
+                            onPreviousInteractionRejected()
+                            return@execute
+                        }
                         if (allowStreamUsageFallback && isStreamOptionsRejected(config, event.data)) {
                             onStreamUsageRejected()
                             return@execute
@@ -232,7 +255,7 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                     if (config.requestProtocol == ApiProtocol.ChatCompletions && payload["usage"] is JsonObject) {
                         chatUsagePayload = payload
                     }
-                    if (config.recoverResponses && responseId == null) {
+                    if ((config.recoverResponses || config.requestProtocol == ApiProtocol.Gemini) && responseId == null) {
                         checkpointId(config.requestProtocol, payload)?.let {
                             responseId = it
                             if (streamAccepted) {
@@ -504,6 +527,13 @@ internal fun isStreamOptionsRejected(config: OpenAIModelConfig, body: String): B
     if (config.requestProtocol != ApiProtocol.ChatCompletions) return false
     val lower = body.lowercase()
     return "stream_options" in lower || "include_usage" in lower
+}
+
+internal fun isPreviousInteractionRejected(body: String): Boolean {
+    val lower = body.lowercase()
+    return "previous_interaction_id" in lower ||
+        "previous interaction" in lower ||
+        ("interaction" in lower && ("not found" in lower || "expired" in lower || "invalid" in lower || "cannot be found" in lower))
 }
 
 private fun decodeGeminiEvent(payload: JsonObject, name: String?): DecodedEvent =

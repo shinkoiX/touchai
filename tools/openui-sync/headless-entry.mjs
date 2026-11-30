@@ -82,10 +82,136 @@ function getOrCreateSession(sessionId, persistedState) {
   return session;
 }
 
+/**
+ * `@openuidev/lang-core`'s lexer only accepts ASCII `[A-Za-z_$]` for unquoted object keys,
+ * turning unquoted Unicode keys like `{model: "d3", 文本得分: 66.3, 视觉得分: 71.3}` into `"?"`
+ * and breaking Chart/data lookups. Quote unquoted non-ASCII object keys safely outside strings.
+ */
+function quoteUnicodeObjectKeys(source) {
+  if (!source || !/[^\x00-\x7F]/.test(source)) return source;
+  const len = source.length;
+  let out = "";
+  let i = 0;
+  const stack = []; // entries: { kind: '{' | '[' | '(', expectKey: boolean }
+
+  while (i < len) {
+    const ch = source[i];
+    // String literal ("..." or '...')
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (source[j] === "\\") {
+          j += 2;
+        } else if (source[j] === quote) {
+          j++;
+          break;
+        } else {
+          j++;
+        }
+      }
+      out += source.slice(i, j);
+      if (stack.length > 0 && stack[stack.length - 1].kind === "{") {
+        stack[stack.length - 1].expectKey = false;
+      }
+      i = j;
+      continue;
+    }
+    // Line comment
+    if (ch === "/" && i + 1 < len && source[i + 1] === "/") {
+      let j = i + 2;
+      while (j < len && source[j] !== "\n") j++;
+      out += source.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "{") {
+      stack.push({ kind: "{", expectKey: true });
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "[" || ch === "(") {
+      if (stack.length > 0 && stack[stack.length - 1].kind === "{") {
+        stack[stack.length - 1].expectKey = false;
+      }
+      stack.push({ kind: ch, expectKey: false });
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "}" || ch === "]" || ch === ")") {
+      if (stack.length > 0) stack.pop();
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      if (stack.length > 0 && stack[stack.length - 1].kind === "{") {
+        stack[stack.length - 1].expectKey = true;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (stack.length > 0 && stack[stack.length - 1].kind === "{") {
+        stack[stack.length - 1].expectKey = false;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    // Whitespace
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      out += ch;
+      i++;
+      continue;
+    }
+    // Inside an object literal at key position: check for unquoted key before ':'
+    const top = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (top && top.kind === "{" && top.expectKey) {
+      let j = i;
+      while (
+        j < len &&
+        source[j] !== ":" &&
+        source[j] !== "," &&
+        source[j] !== "}" &&
+        source[j] !== "{" &&
+        source[j] !== "[" &&
+        source[j] !== "]" &&
+        source[j] !== "(" &&
+        source[j] !== ")" &&
+        source[j] !== '"' &&
+        source[j] !== "'" &&
+        source[j] !== "\n" &&
+        source[j] !== "\r"
+      ) {
+        j++;
+      }
+      if (j < len && source[j] === ":" && (j + 1 >= len || source[j + 1] !== ":")) {
+        const rawKey = source.slice(i, j);
+        const trimmedKey = rawKey.trimEnd();
+        const trailingWs = rawKey.slice(trimmedKey.length);
+        if (trimmedKey.length > 0 && /[^\x00-\x7F]/.test(trimmedKey)) {
+          out += JSON.stringify(trimmedKey) + trailingWs + ":";
+          top.expectKey = false;
+          i = j + 1;
+          continue;
+        }
+      }
+      top.expectKey = false;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 export function pushText(sessionId, fullText, persistedStateJson) {
   const persisted = persistedStateJson ? JSON.parse(persistedStateJson) : {};
   const session = getOrCreateSession(sessionId, persisted);
-  session.lastParsed = session.parser.set(fullText);
+  session.lastParsed = session.parser.set(quoteUnicodeObjectKeys(fullText));
   const decls = session.lastParsed.stateDeclarations || {};
   session.defaults = decls;
   session.store.initialize(decls, session.persisted);
