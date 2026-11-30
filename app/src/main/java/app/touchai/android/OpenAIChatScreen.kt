@@ -3,6 +3,7 @@ package app.touchai.android
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.widget.Toast
 import java.io.IOException
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,6 +37,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,7 +99,9 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     val compact = LocalWindowInfo.current.containerSize.height / LocalDensity.current.density < 450f
     val compactKeyboard = compact && WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val scope = rememberCoroutineScope()
-    var loadingImage by remember { mutableStateOf(false) }
+    var imageToLoad by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var cameraPhoto by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val loadingImage = imageToLoad != null || cameraPhoto != null
     var attachmentMenuOpen by remember { mutableStateOf(false) }
     val exportHistory = rememberDateRangeExport("touchai-chat-history") { uri, range ->
         viewModel.exportHistory(range) {
@@ -110,13 +114,22 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) scope.launch {
-            loadingImage = true
-            try { viewModel.attachImage(ImageProcessor.load(context, uri)) }
-            catch (error: CancellationException) { throw error }
-            catch (error: Exception) { viewModel.reportError("Could not load image: ${error.message}") }
-            finally { loadingImage = false }
-        }
+        imageToLoad = uri
+    }
+    fun clearCameraPhoto() {
+        cameraPhoto?.let { context.contentResolver.delete(it, null, null) }
+        cameraPhoto = null
+    }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        if (saved) imageToLoad = cameraPhoto else clearCameraPhoto()
+    }
+    LaunchedEffect(imageToLoad) {
+        val uri = imageToLoad ?: return@LaunchedEffect
+        try { viewModel.attachImage(ImageProcessor.load(context, uri)) }
+        catch (error: CancellationException) { throw error }
+        catch (error: Exception) { viewModel.reportError("Could not load image: ${error.message}") }
+        if (uri == cameraPhoto) clearCameraPhoto()
+        imageToLoad = null
     }
     LaunchedEffect(state.effortNotice) {
         state.effortNotice?.let { notice ->
@@ -597,6 +610,17 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
                             DropdownMenuItem(text = { Text("Choose image") }, onClick = {
                                 attachmentMenuOpen = false
                                 picker.launch("image/*")
+                            })
+                            DropdownMenuItem(text = { Text("Take photo") }, onClick = {
+                                attachmentMenuOpen = false
+                                try {
+                                    val uri = CameraPhotoProvider.createPhoto(context)
+                                    cameraPhoto = uri
+                                    camera.launch(uri)
+                                } catch (error: Exception) {
+                                    clearCameraPhoto()
+                                    viewModel.reportError("Could not open camera: ${error.message}")
+                                }
                             })
                         }
                     }

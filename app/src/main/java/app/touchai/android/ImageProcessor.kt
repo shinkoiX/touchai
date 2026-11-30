@@ -3,6 +3,7 @@ package app.touchai.android
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import androidx.core.graphics.scale
 import app.touchai.core.openai.OpenAIImage
@@ -43,14 +44,11 @@ object ImageProcessor {
     }
 
     suspend fun load(context: Context, uri: Uri): Bitmap = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds); Unit }
-            ?: throw IOException("The image cannot be opened.")
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IOException("Unsupported image format.")
-        val options = BitmapFactory.Options().apply { inSampleSize = 1 }
-        while (maxOf(bounds.outWidth, bounds.outHeight) / options.inSampleSize > 4096) options.inSampleSize *= 2
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-            ?: throw IOException("The image cannot be decoded.")
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            var sample = 1
+            while (maxOf(info.size.width, info.size.height) / sample > 4096) sample *= 2
+            decoder.setTargetSampleSize(sample)
+        }
     }
 }

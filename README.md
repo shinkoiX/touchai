@@ -87,13 +87,14 @@ notifications to be dismissed; reopening TouchAI restores an enabled notificatio
 
 ## Images and conversations
 
-The image button always offers **Attach screenshot** and **Choose image**, including
+The image button offers **Attach screenshot**, **Choose image**, and **Take photo**, including
 after sending a message or reopening a saved chat. **Attach screenshot** temporarily
 hides TouchAI and the keyboard, takes a fresh screenshot of the underlying screen,
 then returns to the same chat with the new image attached. It preserves your draft,
 conversation, and selected preset. If capture fails, the previous attachment stays.
 
-Screenshots and gallery pictures share one ordered collection. **Settings → Image
+**Take photo** opens the device camera and attaches the confirmed picture to the current draft.
+Camera photos, screenshots, and gallery pictures share one ordered collection. **Settings → Image
 limit** sets its capacity from 1–10 images (3 by default). Adding an image beyond
 the limit removes the oldest; lowering the limit keeps the newest images. Each
 image can be cropped, included or excluded, or deleted separately. Included images
@@ -134,7 +135,7 @@ conversation, except changing the image limit. Sent conversations are saved loca
 including their attached images, answers, citations, and AI configuration. Use **Chat history** in the chat toolbar to
 reopen and continue a conversation or delete it. **New chat** keeps previous chats in
 history. Images appear inside sent messages; tap one to open a larger preview.
-Unsent drafts and attachments remain in memory only.
+Draft text and decoded attachments stay in memory. The system camera writes its capture to a temporary file in TouchAI's private cache.
 
 In **Chat history → ⋮**, use **Export history** to save all chats or choose a range of
 local dates by last update. The JSON file includes complete chats and attached images.
@@ -265,7 +266,7 @@ are encrypted with AES-GCM using Android Keystore. App files and the log databas
 are excluded from cloud backup and device transfer. Sent images are stored with
 their chats in private app files; deleting a chat removes its saved images and
 messages. API keys in saved chat configurations are encrypted with the same Keystore
-protection. Unsent screenshots and prepared images are not written to disk.
+protection. TouchAI removes the temporary camera file after loading the photo or cancelling capture.
 
 **Settings → Request logs** records every dispatched chat request, retry, and
 connection test. Logs include sent message text (including conversation context),

@@ -3,7 +3,16 @@ package app.touchai.android
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.ExifInterface
+import android.net.Uri
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.geometry.Offset
@@ -37,6 +46,7 @@ class ChatFlowInstrumentedTest {
     private val custom = AiConfiguration(OpenAIModelConfig(apiKey = "test-only", model = "custom-model", webSearch = false))
 
     private fun setup(attachScreenshots: Boolean = true, screenshotOverride: Boolean? = null,
+        resultOwner: ActivityResultRegistryOwner = compose.activity,
         captureScreenshot: suspend () -> Bitmap = { Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888) }) {
         var storedSettings = AppSettings(
             api = OpenAIModelConfig(apiKey = "test-only", model = "default-model"),
@@ -56,12 +66,63 @@ class ChatFlowInstrumentedTest {
         }
         compose.runOnUiThread { viewModel = testChatViewModel(history, repository, client); store.put("test", viewModel) }
         compose.setContent { TouchAiTheme {
-            OpenAIChatScreen(viewModel, (compose.activity.application as TouchAiApplication).quickAccess, captureScreenshot)
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides resultOwner) {
+                OpenAIChatScreen(viewModel, (compose.activity.application as TouchAiApplication).quickAccess, captureScreenshot)
+            }
         } }
         compose.waitUntil(5_000) { viewModel.uiState.value.ready }
     }
 
     @After fun cleanup() { compose.runOnUiThread { store.clear() }; events.close(); historyDirectory.deleteRecursively() }
+
+    @Test fun cameraPhotoCanBeCancelledOrAttachedAndSentWithItsOrientation() {
+        var code = 0
+        lateinit var uri: Uri
+        val registry = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?) {
+                code = requestCode
+                val intent = contract.createIntent(compose.activity, input)
+                assertEquals(MediaStore.ACTION_IMAGE_CAPTURE, intent.action)
+                uri = intent.getParcelableExtra(MediaStore.EXTRA_OUTPUT)!!
+                assertEquals("${compose.activity.packageName}.camera", uri.authority)
+            }
+        }
+        setup(attachScreenshots = false, resultOwner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = registry
+        })
+        compose.onNode(hasSetTextAction()).performTextReplacement("Camera draft")
+        fun takePhoto() {
+            compose.onNodeWithContentDescription("Attach image").performClick()
+            compose.onNodeWithText("Take photo").performClick()
+        }
+        fun cameraFile() = File(compose.activity.cacheDir, "camera/${uri.lastPathSegment}")
+        takePhoto()
+        compose.runOnIdle { registry.dispatchResult(code, false) }
+        compose.onNode(hasSetTextAction()).assertTextContains("Camera draft")
+        assertTrue(viewModel.uiState.value.attachments.isEmpty())
+        assertFalse(cameraFile().exists())
+
+        takePhoto()
+        val resolver = compose.activity.contentResolver
+        resolver.openOutputStream(uri)!!.use {
+            Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.JPEG, 90, it)
+        }
+        resolver.openFileDescriptor(uri, "rw")!!.use {
+            ExifInterface(it.fileDescriptor).apply {
+                setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
+                saveAttributes()
+            }
+        }
+        compose.runOnIdle { registry.dispatchResult(code, true) }
+        compose.waitUntil(5_000) { viewModel.uiState.value.attachments.singleOrNull()?.image != null }
+        val photo = viewModel.uiState.value.attachments.single()
+        assertEquals(480, photo.original!!.width)
+        assertEquals(640, photo.original!!.height)
+        assertFalse(cameraFile().exists())
+        compose.onNodeWithContentDescription("Send").performClick()
+        compose.waitUntil(5_000) { request != null }
+        assertEquals(listOf(photo.image), request!!.messages.last().images)
+    }
 
     @Test fun photoTapsToggleInclusionAndNumbersFollowSendingOrderWhileCropUsesItsButton() {
         setup()

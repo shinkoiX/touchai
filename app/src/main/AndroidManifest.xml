@@ -16,6 +16,13 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.TouchAI">
+        <provider
+            android:name=".CameraPhotoProvider"
+            android:authorities="${applicationId}.camera"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/camera_photo_paths" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:launchMode="singleTask"
