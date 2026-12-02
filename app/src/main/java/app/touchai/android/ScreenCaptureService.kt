@@ -45,9 +45,9 @@ class ScreenCaptureService : AccessibilityService() {
     private var cornerSwipe: CornerSwipeView? = null
     private var bubbleVisible = false
     private var cornerSwipeVisible = false
-    private var forwardingTap = false
+    private var forwardingGesture = false
     private val touchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val tapMutex = Mutex()
+    private val gestureMutex = Mutex()
     private var capturing = false
     private var options = QuickAccessSettings()
     private val params by lazy {
@@ -99,7 +99,7 @@ class ScreenCaptureService : AccessibilityService() {
     fun setCornerSwipeVisible(visible: Boolean) {
         cornerSwipeVisible = visible
         if (visible && cornerSwipe == null) {
-            cornerSwipe = CornerSwipeView(this, ::forwardCornerTap) {
+            cornerSwipe = CornerSwipeView(this, ::forwardCornerGesture) {
                 if (!capturing) startActivity(CaptureActivity.intent(this))
             }.apply { configure(options) }
             positionCornerSwipe(updateWindow = false)
@@ -108,51 +108,77 @@ class ScreenCaptureService : AccessibilityService() {
         cornerSwipe?.visibility = if (visible && !capturing) View.VISIBLE else View.GONE
     }
 
-    private fun forwardCornerTap(x: Float, y: Float) {
+    private fun forwardCornerGesture(replay: CornerGestureReplay) {
+        if (replay.strokes.isEmpty()) return
         touchScope.launch {
-            tapMutex.withLock {
+            gestureMutex.withLock {
                 if (!cornerSwipeVisible || capturing) return@withLock
-                forwardingTap = true
+                forwardingGesture = true
                 updateCornerTouchability()
                 try {
-                    // Let the input window become non-touchable before replaying the user's tap.
+                    // Let the input window become non-touchable before replaying the user's gesture.
                     repeat(2) { nextFrame() }
                     if (!cornerSwipeVisible || capturing) return@withLock
-                    val path = Path().apply { moveTo(x, y) }
-                    val gesture = GestureDescription.Builder()
-                        .addStroke(GestureDescription.StrokeDescription(path, 0, 1))
-                        .build()
-                    suspendCancellableCoroutine { continuation ->
-                        val callback = object : GestureResultCallback() {
-                            override fun onCompleted(gestureDescription: GestureDescription) {
-                                if (continuation.isActive) continuation.resume(Unit)
+                    val bounds = windowManager.maximumWindowMetrics.bounds
+                    val maxX = (bounds.width() - 1).coerceAtLeast(0).toFloat()
+                    val maxY = (bounds.height() - 1).coerceAtLeast(0).toFloat()
+                    var previousStroke: GestureDescription.StrokeDescription? = null
+                    var lastPoint: CornerReplayPoint? = null
+                    for ((index, segment) in replay.strokes.withIndex()) {
+                        if (!cornerSwipeVisible || capturing) {
+                            val activeStroke = previousStroke
+                            val releasePoint = lastPoint
+                            if (activeStroke != null && releasePoint != null) {
+                                val releasePath = Path().apply {
+                                    moveTo(releasePoint.x.coerceIn(0f, maxX), releasePoint.y.coerceIn(0f, maxY))
+                                }
+                                val releaseStroke = activeStroke.continueStroke(releasePath, 0, 1, false)
+                                dispatchCornerGesture(GestureDescription.Builder().addStroke(releaseStroke).build())
                             }
-                            override fun onCancelled(gestureDescription: GestureDescription) {
-                                if (continuation.isActive) continuation.resume(Unit)
-                            }
+                            return@withLock
                         }
-                        if (!dispatchGesture(gesture, callback, null)) {
-                            runtime.reportTapForwardingFailure()
-                            continuation.resume(Unit)
-                        }
+                        val path = segment.toClampedPath(maxX, maxY)
+                        val willContinue = index < replay.strokes.lastIndex
+                        val stroke = previousStroke?.continueStroke(path, 0, segment.durationMillis, willContinue)
+                            ?: GestureDescription.StrokeDescription(path, 0, segment.durationMillis, willContinue)
+                        previousStroke = stroke
+                        lastPoint = segment.points.last()
+                        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                        if (!dispatchCornerGesture(gesture)) break
                     }
                 } catch (_: SecurityException) {
-                    runtime.reportTapForwardingFailure()
+                    runtime.reportGestureForwardingFailure()
                 } finally {
-                    forwardingTap = false
+                    forwardingGesture = false
                     updateCornerTouchability()
                 }
             }
         }
     }
 
+    private suspend fun dispatchCornerGesture(gesture: GestureDescription): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription) {
+                    if (continuation.isActive) continuation.resume(true)
+                }
+                override fun onCancelled(gestureDescription: GestureDescription) {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+            }
+            if (!dispatchGesture(gesture, callback, null)) {
+                runtime.reportGestureForwardingFailure()
+                if (continuation.isActive) continuation.resume(false)
+            }
+        }
+
     private fun updateCornerTouchability() {
-        cornerSwipeParams.flags = if (forwardingTap) {
+        cornerSwipeParams.flags = if (forwardingGesture) {
             cornerSwipeParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
             cornerSwipeParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
-        cornerSwipe?.let { windowManager.updateViewLayout(it, cornerSwipeParams) }
+        cornerSwipe?.takeIf { it.isAttachedToWindow }?.let { windowManager.updateViewLayout(it, cornerSwipeParams) }
     }
 
     @SuppressLint("RtlHardcoded") // Corner choices refer to physical screen edges in every locale.
@@ -363,6 +389,24 @@ class ScreenCaptureService : AccessibilityService() {
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+}
+
+private fun CornerReplayStroke.toClampedPath(maxX: Float, maxY: Float): Path {
+    val path = Path()
+    val first = points.first()
+    var lastX = first.x.coerceIn(0f, maxX)
+    var lastY = first.y.coerceIn(0f, maxY)
+    path.moveTo(lastX, lastY)
+    for (index in 1 until points.size) {
+        val x = points[index].x.coerceIn(0f, maxX)
+        val y = points[index].y.coerceIn(0f, maxY)
+        if (x != lastX || y != lastY) {
+            path.lineTo(x, y)
+            lastX = x
+            lastY = y
+        }
+    }
+    return path
 }
 
 private suspend fun nextFrame() = suspendCancellableCoroutine<Unit> { continuation ->

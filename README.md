@@ -40,12 +40,12 @@ selected corner; their labels and the handle arrow update automatically. For
 example, the diagonal swipe is up-right at bottom-left and down-left at top-right.
 **Double tap** and **Long press** work at every corner. The default is a diagonal
 swipe from bottom-left. Start inside the corner area, clear of system bars and
-cutouts; swipes capture on release. Ordinary single taps in the area are forwarded
-to the app underneath. With **Double tap** selected, a single tap waits briefly
-for Android to rule out a second tap. Drags starting in the area remain reserved
-for gesture detection.
+cutouts; swipes capture on release without moving the screen underneath. Ordinary
+single taps and non-capture swipes or long presses starting in the area are
+forwarded to the app underneath on release. With **Double tap** selected, a single
+tap waits briefly for Android to rule out a second tap.
 The filled, outlined handle covers the exact touch area. Set **Opacity** from
-0–100% (35% by default); 0% makes it invisible while keeping gestures and tap
+0–100% (35% by default); 0% makes it invisible while keeping gestures and touch
 forwarding active. Use **Touch area size** to set its width and height from
 32–160 dp (48 dp by default). The rest of the screen remains usable normally.
 This works with the floating button disabled and uses the existing Screen capture
@@ -255,9 +255,9 @@ and later, then wait for covering system windows to stay absent while the closin
 animation and blur settle. The delay defaults to 200 ms and can be adjusted from
 0–1000 ms in **Settings → Quick access → Notification capture delay**.
 The service reads window types and bounds for that readiness check;
-it does not inspect app view hierarchies. Ordinary taps intercepted by the corner
-area are replayed at the same screen position using Android's accessibility gesture
-API, with the corner window temporarily made non-touchable.
+it does not inspect app view hierarchies. Non-capture taps and swipes intercepted
+by the corner area are replayed using Android's accessibility gesture API, with
+the corner window temporarily made non-touchable.
 Protected screens can block or blank screenshots; text-only conversation remains
 available. Capture stops safely when access is unavailable or revoked.
 

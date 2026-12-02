@@ -80,8 +80,8 @@ class QuickAccessRuntime(private val context: Context, private val repository: D
         updateOverlays()
     }
 
-    fun reportTapForwardingFailure() {
-        mutableState.update { it.copy(error = "Could not forward the tap. Re-enable TouchAI screen capture in Android Accessibility settings.") }
+    fun reportGestureForwardingFailure() {
+        mutableState.update { it.copy(error = "Could not forward the gesture. Re-enable TouchAI screen capture in Android Accessibility settings.") }
     }
 
     private fun updateOverlays() {
