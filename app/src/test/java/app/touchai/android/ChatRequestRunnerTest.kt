@@ -233,27 +233,53 @@ class ChatRequestRunnerTest {
         val ai = AiConfiguration(api, instructions = "Be brief.", openUi = true)
         val rich = send(ai)
         val input = rich.getValue("input").jsonArray.map { it.jsonObject }
-        assertEquals(listOf("developer", "user", "assistant", "user"), input.map { it.getValue("role").jsonPrimitive.content })
+        assertEquals(listOf("developer", "user", "assistant", "user", "assistant", "user"), input.map { it.getValue("role").jsonPrimitive.content })
         val uiPrompt = input.first().getValue("content").jsonPrimitive.content
         assertTrue(uiPrompt.startsWith("OPENUI_SYSTEM_PROMPT"))
         assertTrue(uiPrompt.contains("Web Search First"))
         assertFalse(uiPrompt.contains(ai.instructions))
-        assertEquals(ai.instructions, rich.getValue("instructions").jsonPrimitive.content)
+        assertFalse(rich.containsKey("instructions"))
+        assertEquals("Additional instructions for this conversation:\nBe brief.", input[1].getValue("content").jsonPrimitive.content)
+        assertEquals("root = Col([Text(\"Understood.\")])", input[2].getValue("content").jsonPrimitive.content)
 
         val chatGpt = api.copy(authentication = AuthenticationMethod.ChatGpt, protocol = ApiProtocol.ChatCompletions)
         val noPreset = send(ai.copy(api = chatGpt, instructions = ""))
-        assertEquals(rich["input"], noPreset["input"])
+        val noPresetInput = noPreset.getValue("input").jsonArray.map { it.jsonObject }
+        assertEquals(listOf("developer", "user", "assistant", "user"), noPresetInput.map { it.getValue("role").jsonPrimitive.content })
+        assertEquals(input.first(), noPresetInput.first())
+        assertEquals(input.drop(3), noPresetInput.drop(1))
         assertFalse(noPreset.containsKey("instructions"))
 
         val plain = send(ai.copy(openUi = false))
-        assertEquals(input.drop(1), plain.getValue("input").jsonArray.toList())
+        assertEquals(noPresetInput.drop(1), plain.getValue("input").jsonArray.toList())
         assertEquals(ai.instructions, plain.getValue("instructions").jsonPrimitive.content)
 
         val gemini = send(ai.copy(api = api.copy(protocol = ApiProtocol.Gemini)))
+        val geminiNoPreset = send(ai.copy(api = api.copy(protocol = ApiProtocol.Gemini), instructions = ""))
         val chat = send(ai.copy(api = api.copy(protocol = ApiProtocol.ChatCompletions)))
-        val combined = "${uiPrompt}\n\n## User Additional Instructions\n${ai.instructions}"
-        assertEquals(combined, gemini.getValue("system_instruction").jsonPrimitive.content)
-        assertEquals(combined, chat.getValue("messages").jsonArray.first().jsonObject.getValue("content").jsonPrimitive.content)
+        assertEquals(uiPrompt, gemini.getValue("system_instruction").jsonPrimitive.content)
+        assertEquals(uiPrompt, geminiNoPreset.getValue("system_instruction").jsonPrimitive.content)
+        val geminiInput = gemini.getValue("input").jsonArray.map { step ->
+            val obj = step.jsonObject
+            obj.getValue("type").jsonPrimitive.content to
+                obj.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+        }
+        assertEquals(
+            listOf(
+                "user_input" to "Show the label \"Ready\".",
+                "model_output" to "root = Col([Text(\"Ready\")])",
+                "user_input" to "Additional instructions for this conversation:\nBe brief.",
+                "model_output" to "root = Col([Text(\"Understood.\")])",
+                "user_input" to "Hi",
+                "model_output" to "Hello",
+                "user_input" to "Continue",
+            ),
+            geminiInput,
+        )
+        val chatMessages = chat.getValue("messages").jsonArray.map { it.jsonObject }
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant", "user"), chatMessages.map { it.getValue("role").jsonPrimitive.content })
+        assertEquals(uiPrompt, chatMessages.first().getValue("content").jsonPrimitive.content)
+        assertEquals("Additional instructions for this conversation:\nBe brief.", chatMessages[1].getValue("content").jsonPrimitive.content)
     }
 
     @Test fun geminiRichUiExampleIsSentOnlyWithFullHistory() = runTest {
@@ -272,7 +298,8 @@ class ChatRequestRunnerTest {
         HttpClient(engine).use { http ->
             val runner = ChatRequestRunner(history, OpenAIModel(http), { _, _ -> error("Unexpected cancellation") },
                 backgroundScope, {}, {}, openUiPromptProvider = { "OPENUI_SYSTEM_PROMPT" })
-            val ai = AiConfiguration(api.copy(baseUrl = GeminiBaseUrl, protocol = ApiProtocol.Gemini, backgroundResponses = false), openUi = true)
+            val ai = AiConfiguration(api.copy(baseUrl = GeminiBaseUrl, protocol = ApiProtocol.Gemini, backgroundResponses = false),
+                instructions = "Reply in Chinese.", openUi = true)
             suspend fun send(text: String, previous: List<ChatTurn> = emptyList(), config: AiConfiguration = ai): List<ChatTurn> {
                 val turns = previous + ChatTurn(ChatMessage(MessageRole.User, text), config)
                 runner.start(SavedChat("chat", 1, null, turns)).job.join()
@@ -289,9 +316,15 @@ class ChatRequestRunnerTest {
                 value.getValue("type").jsonPrimitive.content to
                     value.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
             }
-            val example = listOf("user_input" to "Show the label \"Ready\".", "model_output" to "root = Col([Text(\"Ready\")])")
+            val example = listOf(
+                "user_input" to "Show the label \"Ready\".",
+                "model_output" to "root = Col([Text(\"Ready\")])",
+                "user_input" to "Additional instructions for this conversation:\nReply in Chinese.",
+                "model_output" to "root = Col([Text(\"Understood.\")])",
+            )
             val firstInput = example + ("user_input" to "First")
             assertEquals(firstInput, input(0))
+            assertFalse(bodies[0].getValue("system_instruction").jsonPrimitive.content.contains("Reply in Chinese."))
             assertEquals(JsonPrimitive("turn-1"), bodies[1]["previous_interaction_id"])
             assertEquals(listOf("user_input" to "Second"), input(1))
             assertEquals(JsonPrimitive("turn-2"), bodies[2]["previous_interaction_id"])
@@ -300,6 +333,7 @@ class ChatRequestRunnerTest {
             assertEquals(firstInput + listOf("model_output" to "Reply", "user_input" to "Second",
                 "model_output" to "Reply", "user_input" to "Third"), input(3))
             assertEquals(listOf("user_input" to "Plain"), input(4))
+            assertEquals("Reply in Chinese.", bodies[4].getValue("system_instruction").jsonPrimitive.content)
             assertEquals(listOf("First", "Second", "Third"), recovered.map { it.user.text })
             assertEquals(listOf("Reply", "Reply", "Reply"), recovered.map { it.answer })
         }

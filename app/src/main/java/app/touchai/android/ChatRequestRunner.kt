@@ -49,6 +49,15 @@ private val geminiOpenUiExample = listOf(
     ChatMessage(MessageRole.Assistant, "root = Col([Text(\"Ready\")])"),
 )
 
+private fun openUiUserInstructionTurns(userInstructions: String): List<ChatMessage> {
+    val trimmed = userInstructions.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    return listOf(
+        ChatMessage(MessageRole.User, "Additional instructions for this conversation:\n$trimmed"),
+        ChatMessage(MessageRole.Assistant, "root = Col([Text(\"Understood.\")])"),
+    )
+}
+
 /** Owns network work independently of activities and their view models. */
 class ChatRequestRunner(
     private val history: ChatHistoryRepository,
@@ -320,17 +329,32 @@ class ChatRequestRunner(
         if (!ai.openUi) return this
         val prompt = openUiPromptProvider() ?: return this
         val protocol = ai.api.requestProtocol
+        // Keep the leading static OpenUI block 100% invariant across presets/user instructions:
+        // - Gemini 4 hashes `system_instruction` atomically (tail edits invalidate the entire ~10k cache)
+        //   and needs multi-turn `input` (`geminiOpenUiExample`) to trigger implicit caching.
+        // - OpenAI Responses caches the leading `developer` message across GPT-6.2/6.1/5.x only when it
+        //   stays byte-identical and variable instructions do not precede or mutate it.
         val richUiInstructions = OpenUiAssets.mergeInstructions(
-            userInstructions = if (protocol == ApiProtocol.Responses) "" else instructions,
+            userInstructions = "",
             openUiSystemPrompt = prompt,
             enabled = true,
             webSearchEnabled = ai.api.webSearch,
         )
+        val userTurns = openUiUserInstructionTurns(instructions)
         return when (protocol) {
-            // GPT-6.2 appends top-level instructions after the last cacheable input.
-            ApiProtocol.Responses -> copy(responsesDeveloperMessage = richUiInstructions)
-            ApiProtocol.Gemini -> copy(instructions = richUiInstructions, geminiExamples = geminiOpenUiExample)
-            ApiProtocol.ChatCompletions -> copy(instructions = richUiInstructions)
+            ApiProtocol.Responses -> copy(
+                instructions = "",
+                responsesDeveloperMessage = richUiInstructions,
+                openingMessages = userTurns,
+            )
+            ApiProtocol.Gemini -> copy(
+                instructions = richUiInstructions,
+                openingMessages = geminiOpenUiExample + userTurns,
+            )
+            ApiProtocol.ChatCompletions -> copy(
+                instructions = richUiInstructions,
+                openingMessages = userTurns,
+            )
         }
     }
 

@@ -54,8 +54,11 @@ data class OpenAIRequest(
     val connectionId: String? = null,
     val previousInteractionId: String? = null,
     val responsesDeveloperMessage: String? = null,
-    /** Opening examples for a full Gemini input, separate from the user's chat history. */
-    val geminiExamples: List<ChatMessage> = emptyList(),
+    /**
+     * Synthetic opening turns inserted after the static system/developer prompt and before the user's
+     * chat history (omitted when chaining Gemini via [previousInteractionId]).
+     */
+    val openingMessages: List<ChatMessage> = emptyList(),
 )
 
 sealed interface OpenAIStreamEvent {
@@ -136,7 +139,7 @@ fun buildRequestBody(
                     put("role", "system")
                     put("content", request.instructions)
                 })
-                request.messages.forEach { message -> add(buildJsonObject {
+                (request.openingMessages + request.messages).forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)
                     if (message.images.isEmpty()) {
                         put("content", message.text)
@@ -174,7 +177,7 @@ fun buildRequestBody(
                         put("content", text)
                     })
                 }
-                request.messages.forEach { message -> add(buildJsonObject {
+                (request.openingMessages + request.messages).forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)
                     if (message.images.isEmpty()) {
                         put("content", message.text)
@@ -220,7 +223,7 @@ fun buildRequestBody(
             val inputMessages = if (prevId != null && request.messages.isNotEmpty()) {
                 listOf(request.messages.last())
             } else {
-                request.geminiExamples + request.messages
+                request.openingMessages + request.messages
             }
             putJsonArray("input") {
                 inputMessages.forEach { message -> add(buildJsonObject {
