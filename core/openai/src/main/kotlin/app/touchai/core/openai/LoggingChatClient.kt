@@ -183,7 +183,23 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
                     put("events", JsonArray(responseEvents))
                     failure?.message?.let { put("error", it) }
                 }
-                failure?.let { put("errorType", it.javaClass.simpleName) }
+                failure?.let { error ->
+                    put("errorType", throwableTypeName(error))
+                    val causes = collectCauseChain(error)
+                    if (causes.isNotEmpty()) {
+                        put("errorCauseType", throwableTypeName(causes.last()))
+                        put("errorCause", causes.joinToString(" <- ", transform = ::formatThrowableSummary))
+                    }
+                    val suppressed = collectSuppressed(error, causes)
+                    if (suppressed.isNotEmpty()) {
+                        putJsonArray("errorSuppressed") {
+                            suppressed.forEach { suppressedError ->
+                                val chain = listOf(suppressedError) + collectCauseChain(suppressedError)
+                                add(chain.joinToString(" <- ", transform = ::formatThrowableSummary))
+                            }
+                        }
+                    }
+                }
                 (failure as? OpenAIRequestException)?.httpStatus?.let { put("httpStatus", it) }
             }
             withContext(NonCancellable) {
@@ -191,6 +207,40 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
             }
         }
     }
+}
+
+private fun throwableTypeName(error: Throwable): String =
+    error.javaClass.simpleName.ifBlank { error.javaClass.name }
+
+private fun formatThrowableSummary(error: Throwable): String {
+    val type = throwableTypeName(error)
+    val message = error.message?.trim()?.takeIf(String::isNotEmpty)
+    return if (message != null) "$type: $message" else type
+}
+
+private fun collectCauseChain(error: Throwable, maxDepth: Int = 8): List<Throwable> {
+    val causes = mutableListOf<Throwable>()
+    val seen = mutableSetOf<Throwable>(error)
+    var current = error.cause
+    while (current != null && seen.add(current) && causes.size < maxDepth) {
+        causes += current
+        current = current.cause
+    }
+    return causes
+}
+
+private fun collectSuppressed(error: Throwable, causes: List<Throwable>, maxCount: Int = 4): List<Throwable> {
+    val seen = mutableSetOf<Throwable>(error).apply { addAll(causes) }
+    val result = mutableListOf<Throwable>()
+    for (node in listOf(error) + causes) {
+        for (suppressed in node.suppressed) {
+            if (seen.add(suppressed)) {
+                result += suppressed
+                if (result.size >= maxCount) return result
+            }
+        }
+    }
+    return result
 }
 
 internal fun redactLogCredentials(value: JsonElement, apiKey: String): JsonElement = when (value) {

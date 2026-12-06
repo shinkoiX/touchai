@@ -12,9 +12,6 @@ import app.touchai.core.openai.LoggingChatClient
 import app.touchai.core.openai.ChatGptOAuth
 import app.touchai.core.openui.OpenUiAssets
 import app.touchai.core.openui.OpenUiEngine
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.okhttp.OkHttp
-import io.ktor.client.plugins.HttpTimeout
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,14 +46,7 @@ class TouchAiApplication : Application() {
     }
 
     private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val httpClient by lazy {
-        HttpClient(OkHttp) {
-            expectSuccess = false
-            followRedirects = false
-            install(HttpTimeout) { requestTimeoutMillis = 30_000; connectTimeoutMillis = 15_000; socketTimeoutMillis = 120_000 }
-            engine { config { retryOnConnectionFailure(false) } }
-        }
-    }
+    private val httpClient by lazy { createTouchAiHttpClient() }
     private val responseClient by lazy { OpenAIModel(httpClient) }
     val modelCatalog by lazy { ApiModelCatalog(httpClient) }
     val updateChecker by lazy { AppUpdateChecker(httpClient) }

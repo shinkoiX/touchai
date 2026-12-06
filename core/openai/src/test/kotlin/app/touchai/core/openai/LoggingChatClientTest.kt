@@ -56,6 +56,33 @@ class LoggingChatClientTest {
         assertEquals(401, result.data.getValue("httpStatus").jsonPrimitive.int)
         assertTrue(result.json().toString().contains("Echoed [REDACTED]"))
         assertFalse(result.json().toString().contains("secret-api-key"))
+        assertFalse(result.data.containsKey("errorCauseType"))
+        assertFalse(result.data.containsKey("errorCause"))
+        assertFalse(result.data.containsKey("errorSuppressed"))
+    }
+
+    @Test fun interruptedFailureRecordsRedactedCauseChainAndSuppressedErrors() = runTest {
+        val sink = Sink()
+        val root = java.io.EOFException("unexpected end of stream for secret-api-key")
+        val firstAttempt = java.net.SocketException("Connection reset using secret-api-key")
+        val wrapped = javax.net.ssl.SSLHandshakeException("Connection closed by peer").apply {
+            initCause(root)
+            addSuppressed(firstAttempt)
+        }
+        val error = ResponseInterruptedException("Connection interrupted. This request does not support server-side recovery.", wrapped)
+        val logged = LoggingChatClient(client { flow { throw error } }, sink)
+        try { logged.stream(config, request).toList(); fail("Expected interrupted") }
+        catch (actual: ResponseInterruptedException) { assertSame(error, actual) }
+        val result = sink.finishes.single()
+        assertEquals("Interrupted", result.status)
+        assertEquals("ResponseInterruptedException", result.data.getValue("errorType").jsonPrimitive.content)
+        assertEquals("EOFException", result.data.getValue("errorCauseType").jsonPrimitive.content)
+        val causeText = result.data.getValue("errorCause").jsonPrimitive.content
+        assertTrue(causeText.contains("SSLHandshakeException: Connection closed by peer"))
+        assertTrue(causeText.contains("EOFException: unexpected end of stream for [REDACTED]"))
+        val suppressed = result.data.getValue("errorSuppressed").jsonArray.single().jsonPrimitive.content
+        assertEquals("SocketException: Connection reset using [REDACTED]", suppressed)
+        assertFalse(result.json().toString().contains("secret-api-key"))
     }
 
     @Test fun incompleteAndRetriedRequestsHaveSeparateRecords() = runTest {
