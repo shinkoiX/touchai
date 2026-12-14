@@ -350,4 +350,106 @@ class OpenAIModelStreamTest {
         assertEquals("auto", firstBody.getValue("reasoning").jsonObject["summary"]?.jsonPrimitive?.content)
         assertFalse(secondBody.getValue("reasoning").jsonObject.containsKey("summary"))
     }
+
+    @Test fun largePayloadEmitsMonotonicUploadProgressAndDeliversIntactJson() = runBlocking {
+        enqueue(chat("Received large image", "stop"))
+        val largeImage = OpenAIImage("data:image/webp;base64," + "A".repeat(200_000))
+        val largeRequest = OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Describe", listOf(largeImage))))
+        val events = model.stream(config(), largeRequest).toList()
+        val progress = events.filterIsInstance<OpenAIStreamEvent.UploadProgress>()
+        assertTrue("Expected upload progress events for large payload", progress.size >= 2)
+        assertEquals(0L, progress.first().sentBytes)
+        assertEquals(progress.last().totalBytes, progress.last().sentBytes)
+        assertTrue(progress.last().totalBytes > 200_000L)
+        assertTrue(progress.zipWithNext().all { (a, b) -> a.sentBytes <= b.sentBytes && a.totalBytes == b.totalBytes })
+
+        val recorded = server.takeRequest()
+        assertEquals(progress.last().totalBytes, recorded.bodySize)
+        val body = Json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+        assertTrue(body.toString().contains("data:image/webp;base64,AAAA"))
+    }
+
+    @Test fun smallTextPayloadSkipsUploadProgressEvents() = runBlocking {
+        enqueue(chat("Hi", "stop"))
+        val events = model.stream(config(), request).toList()
+        assertTrue(events.filterIsInstance<OpenAIStreamEvent.UploadProgress>().isEmpty())
+    }
+
+    @Test fun uploadsGeminiImageAndFallsBackToInlineWhenRemoteUriIsRejected() = runBlocking {
+        val geminiConfig = config(ApiProtocol.Gemini).copy(baseUrl = server.url("/v1beta").toString().trimEnd('/'))
+        val rawWebp = "RIFF\u001e\u0000\u0000\u0000WEBPVP8L".toByteArray(Charsets.ISO_8859_1)
+        val image = OpenAIImage("data:image/webp;base64,${java.util.Base64.getEncoder().encodeToString(rawWebp)}")
+
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"file":{"uri":"https://example.test/v1beta/files/img-1","mimeType":"image/webp"}}"""),
+        )
+        val progress = mutableListOf<Pair<Long, Long>>()
+        val ref = model.uploadImage(geminiConfig, image) { sent, total -> progress += sent to total }
+        assertNotNull(ref)
+        assertEquals(RemoteImageKind.GeminiFileUri, ref!!.kind)
+        assertEquals("https://example.test/v1beta/files/img-1", ref.value)
+        assertTrue(progress.any { (sent, total) -> sent == total && total == rawWebp.size.toLong() })
+
+        val uploadReq = server.takeRequest()
+        assertEquals("/upload/v1beta/files?uploadType=media", uploadReq.path)
+        assertEquals("image/webp", uploadReq.getHeader("Content-Type"))
+        assertEquals("test-only-key", uploadReq.getHeader("x-goog-api-key"))
+        assertArrayEquals(rawWebp, uploadReq.body.readByteArray())
+
+        // First /interactions call uses uri; simulate 404 to verify automatic inline Base64 fallback.
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"message":"File expired"}}"""))
+        enqueue(
+            sse("""{"index":0,"delta":{"type":"text","text":"Recovered"},"event_type":"step.delta"}""") +
+                sse("""{"interaction":{"id":"int-1","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Recovered"}]}]},"event_type":"interaction.completed"}"""),
+        )
+        val result = model.complete(
+            geminiConfig,
+            OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Look", listOf(image.copy(remoteRef = ref))))),
+        )
+        assertEquals("Recovered", result.text)
+
+        val firstAttempt = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val firstContent = firstAttempt.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
+        val firstImg = firstContent[1].jsonObject
+        assertEquals("https://example.test/v1beta/files/img-1", firstImg["uri"]?.jsonPrimitive?.content)
+        assertEquals("image/webp", firstImg["mime_type"]?.jsonPrimitive?.content)
+        assertNull(firstImg["data"])
+
+        val fallbackAttempt = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val fallbackImg = fallbackAttempt.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray[1].jsonObject
+        assertNotNull(fallbackImg["data"])
+        assertNull(fallbackImg["uri"])
+    }
+
+    @Test fun uploadsOpenAiResponsesImageAndReferencesFileId() = runBlocking {
+        val responsesConfig = config(ApiProtocol.Responses)
+        val rawWebp = ByteArray(1024) { it.toByte() }
+        val image = OpenAIImage("data:image/webp;base64,${java.util.Base64.getEncoder().encodeToString(rawWebp)}")
+
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"id":"file-vision-42"}"""),
+        )
+        val ref = model.uploadImage(responsesConfig, image)
+        assertNotNull(ref)
+        assertEquals(RemoteImageKind.OpenAiFileId, ref!!.kind)
+        assertEquals("file-vision-42", ref.value)
+
+        val uploadReq = server.takeRequest()
+        assertEquals("/v1/files", uploadReq.path)
+        assertTrue(uploadReq.getHeader("Content-Type")!!.startsWith("multipart/form-data; boundary="))
+        val uploadBody = uploadReq.body.readUtf8()
+        assertTrue(uploadBody.contains("name=\"purpose\""))
+        assertTrue(uploadBody.contains("vision"))
+        assertTrue(uploadBody.contains("filename=\"image.webp\""))
+
+        val body = buildRequestBody(
+            responsesConfig,
+            OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Describe", listOf(image.copy(remoteRef = ref))))),
+        )
+        val imgPart = body.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray[1].jsonObject
+        assertEquals("file-vision-42", imgPart["file_id"]?.jsonPrimitive?.content)
+        assertNull(imgPart["image_url"])
+    }
 }

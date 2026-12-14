@@ -1,5 +1,6 @@
 package app.touchai.core.openai
 
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.*
 
@@ -33,7 +34,30 @@ data class OpenAIModelConfig(
         protocol in listOf(ApiProtocol.Responses, ApiProtocol.Gemini) && backgroundResponses
 }
 
-data class OpenAIImage(val url: String, val detail: String = "auto")
+enum class RemoteImageKind { GeminiFileUri, OpenAiFileId }
+
+data class RemoteImageRef(
+    val kind: RemoteImageKind,
+    val value: String,
+    val mimeType: String,
+    val endpointKey: String,
+)
+
+fun OpenAIModelConfig.remoteUploadEndpointKey(): String? {
+    if (authentication != AuthenticationMethod.ApiKey || apiKey.isBlank()) return null
+    if (requestProtocol != ApiProtocol.Gemini && requestProtocol != ApiProtocol.Responses) return null
+    val normalizedUrl = baseUrl.trim().trimEnd('/')
+    if (normalizedUrl.isEmpty()) return null
+    val keyDigest = MessageDigest.getInstance("SHA-256").digest(apiKey.toByteArray(Charsets.UTF_8))
+    val keyHash = keyDigest.take(8).joinToString("") { "%02x".format(it) }
+    return "${requestProtocol.name}|$normalizedUrl|$keyHash"
+}
+
+data class OpenAIImage(
+    val url: String,
+    val detail: String = "auto",
+    val remoteRef: RemoteImageRef? = null,
+)
 data class GeneratedImage(val id: String, val image: OpenAIImage)
 enum class MessageRole(val value: String) { User("user"), Assistant("assistant") }
 
@@ -62,6 +86,7 @@ data class OpenAIRequest(
 )
 
 sealed interface OpenAIStreamEvent {
+    data class UploadProgress(val sentBytes: Long, val totalBytes: Long) : OpenAIStreamEvent
     data object ThinkingStarted : OpenAIStreamEvent
     data class ReasoningDelta(val text: String) : OpenAIStreamEvent
     data class ReasoningSnapshot(val text: String) : OpenAIStreamEvent
@@ -88,6 +113,11 @@ data class WebCitation(
 
 interface ChatClient {
     fun stream(config: OpenAIModelConfig, request: OpenAIRequest): Flow<OpenAIStreamEvent>
+    suspend fun uploadImage(
+        config: OpenAIModelConfig,
+        image: OpenAIImage,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): RemoteImageRef? = null
 }
 
 data class OpenAICompletion(
@@ -167,6 +197,7 @@ fun buildRequestBody(
             if (config.webSearch) putJsonObject("web_search_options") { }
         }
         ApiProtocol.Responses -> {
+            val endpointKey = config.remoteUploadEndpointKey()
             put("store", config.recoverResponses)
             if (config.recoverResponses) put("background", true)
             if (request.instructions.isNotBlank()) put("instructions", request.instructions)
@@ -189,7 +220,10 @@ fun buildRequestBody(
                             })
                             message.images.forEach { image -> add(buildJsonObject {
                                 put("type", "input_image")
-                                put("image_url", image.url)
+                                val ref = image.remoteRef?.takeIf {
+                                    it.kind == RemoteImageKind.OpenAiFileId && endpointKey != null && it.endpointKey == endpointKey
+                                }
+                                if (ref != null) put("file_id", ref.value) else put("image_url", image.url)
                                 put("detail", image.detail)
                             }) }
                         }
@@ -211,6 +245,7 @@ fun buildRequestBody(
             if (config.webSearch) putJsonArray("tools") { add(buildJsonObject { put("type", "web_search") }) }
         }
         ApiProtocol.Gemini -> {
+            val endpointKey = config.remoteUploadEndpointKey()
             // Store interactions server-side (Interactions API default) so multi-turn chats can chain
             // via previous_interaction_id and keep thoughts/grounding state in Google's implicit cache.
             put("store", true)
@@ -233,7 +268,7 @@ fun buildRequestBody(
                             put("type", "text")
                             put("text", message.text)
                         })
-                        message.images.forEach { image -> add(geminiImage(image)) }
+                        message.images.forEach { image -> add(geminiImage(image, endpointKey)) }
                     }
                 }) }
             }
@@ -257,12 +292,20 @@ internal fun supportsDefaultReasoningSummary(model: String): Boolean {
         "reasoner" in id || "r1" in id || "qwq" in id || "thinking" in id
 }
 
-private fun geminiImage(image: OpenAIImage): JsonObject = buildJsonObject {
+private fun geminiImage(image: OpenAIImage, endpointKey: String? = null): JsonObject = buildJsonObject {
     put("type", "image")
-    val inline = Regex("^data:([^;,]+);base64,(.*)$", RegexOption.DOT_MATCHES_ALL).find(image.url)
-    if (inline != null) {
-        put("mime_type", inline.groupValues[1])
-        put("data", inline.groupValues[2])
-    } else put("uri", image.url)
+    val ref = image.remoteRef?.takeIf {
+        it.kind == RemoteImageKind.GeminiFileUri && endpointKey != null && it.endpointKey == endpointKey
+    }
+    if (ref != null) {
+        put("uri", ref.value)
+        put("mime_type", ref.mimeType)
+    } else {
+        val inline = Regex("^data:([^;,]+);base64,(.*)$", RegexOption.DOT_MATCHES_ALL).find(image.url)
+        if (inline != null) {
+            put("mime_type", inline.groupValues[1])
+            put("data", inline.groupValues[2])
+        } else put("uri", image.url)
+    }
     if (image.detail == "low" || image.detail == "high") put("resolution", image.detail)
 }

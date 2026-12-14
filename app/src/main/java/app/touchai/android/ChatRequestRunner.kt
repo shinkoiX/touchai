@@ -58,6 +58,32 @@ private fun openUiUserInstructionTurns(userInstructions: String): List<ChatMessa
     )
 }
 
+internal const val PRE_UPLOAD_MIN_BYTES: Long = 1L * 1024L * 1024L
+
+internal fun estimatedInlineImageBytes(url: String): Long {
+    if (!url.startsWith("data:image/")) return 0L
+    val marker = url.indexOf(";base64,", startIndex = "data:image/".length)
+    if (marker < 0) return 0L
+    val payloadLen = url.length - (marker + ";base64,".length)
+    if (payloadLen <= 0) return 0L
+    val padding = when {
+        url.endsWith("==") -> 2
+        url.endsWith("=") -> 1
+        else -> 0
+    }
+    return ((payloadLen.toLong() * 3L) / 4L - padding).coerceAtLeast(0L)
+}
+
+class PendingImageUpload(
+    val endpointKey: String,
+    val progress: StateFlow<OpenAIStreamEvent.UploadProgress?>,
+    val deferred: Deferred<RemoteImageRef?>,
+) {
+    fun cancel() {
+        deferred.cancel()
+    }
+}
+
 /** Owns network work independently of activities and their view models. */
 class ChatRequestRunner(
     private val history: ChatHistoryRepository,
@@ -80,10 +106,33 @@ class ChatRequestRunner(
 
     fun find(chatId: String): ActiveChatRequest? = active.value[chatId]
 
+    fun preUploadImage(
+        config: OpenAIModelConfig,
+        image: OpenAIImage,
+        minBytes: Long = PRE_UPLOAD_MIN_BYTES,
+    ): PendingImageUpload? {
+        val endpointKey = config.remoteUploadEndpointKey() ?: return null
+        if (estimatedInlineImageBytes(image.url) <= minBytes) return null
+        val progress = MutableStateFlow<OpenAIStreamEvent.UploadProgress?>(null)
+        val deferred = scope.async {
+            try {
+                client.uploadImage(config, image) { sent, total ->
+                    progress.value = OpenAIStreamEvent.UploadProgress(sent, total)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return PendingImageUpload(endpointKey, progress.asStateFlow(), deferred)
+    }
+
     fun start(
         chat: SavedChat,
         purpose: RequestPurpose = RequestPurpose.Chat,
         targetNodeIds: List<String>? = null,
+        pendingUploads: Map<String, PendingImageUpload> = emptyMap(),
     ): ActiveChatRequest {
         find(chat.id)?.let { return it }
         if (active.value.isEmpty()) onWorkStarted()
@@ -110,7 +159,7 @@ class ChatRequestRunner(
                         launch(start = CoroutineStart.UNDISPATCHED) {
                             execution.job = currentCoroutineContext().job
                             if (index == 0) save(handle)
-                            runNode(handle, execution, purpose)
+                            runNode(handle, execution, purpose, pendingUploads)
                         }
                     }.joinAll()
                 }
@@ -190,7 +239,12 @@ class ChatRequestRunner(
         catch (error: Exception) { mutableError.value = "Could not restore pending requests: ${error.message}" }
     }
 
-    private suspend fun runNode(handle: ActiveChatRequest, execution: NodeExecution, purpose: RequestPurpose) = coroutineScope {
+    private suspend fun runNode(
+        handle: ActiveChatRequest,
+        execution: NodeExecution,
+        purpose: RequestPurpose,
+        pendingUploads: Map<String, PendingImageUpload> = emptyMap(),
+    ) = coroutineScope {
         val nodeId = execution.nodeId
         val initial = handle.state.value
         val turn = turnFor(initial, nodeId) ?: return@coroutineScope
@@ -213,13 +267,14 @@ class ChatRequestRunner(
             } else {
                 initial.turns.dropLast(1)
             }
+            val resolvedUser = awaitPendingUploads(handle, nodeId, turn, pendingUploads)
             val messages = priorTurns.filter { it.status == TurnStatus.Completed }.flatMap {
                 buildList {
                     add(it.user)
                     if (it.answer.isNotEmpty()) add(ChatMessage(MessageRole.Assistant, it.answer))
                     if (it.generatedImages.isNotEmpty()) add(ChatMessage(MessageRole.User, "", it.generatedImages.map { output -> output.image }))
                 }
-            } + turn.user
+            } + resolvedUser
             execution.creationStarted = true
             val previousInteractionId = if (purpose != RequestPurpose.Resume) {
                 resolveGeminiPreviousInteractionId(priorTurns, turn)
@@ -232,45 +287,65 @@ class ChatRequestRunner(
                 previousInteractionId = previousInteractionId)
             client.stream(turn.ai.api, request.withOpenUiInstructions(turn.ai)).collect { event ->
                 when (event) {
+                    is OpenAIStreamEvent.UploadProgress -> update(handle, nodeId) {
+                        if (it.answer.isEmpty() && it.reasoning.isEmpty() && it.generatedImages.isEmpty()) {
+                            it.copy(uploadProgress = event)
+                        } else it
+                    }
                     is OpenAIStreamEvent.ThinkingStarted -> update(handle, nodeId) {
-                        if (it.answer.isEmpty() && it.generatedImages.isEmpty()) it.copy(isThinking = true) else it
+                        if (it.answer.isEmpty() && it.generatedImages.isEmpty()) {
+                            it.copy(isThinking = true, uploadProgress = null)
+                        } else it.copy(uploadProgress = null)
                     }
                     is OpenAIStreamEvent.ReasoningDelta -> {
-                        val immediate = turnFor(handle.state.value, nodeId)?.reasoning.isNullOrEmpty()
+                        val current = turnFor(handle.state.value, nodeId)
+                        if (current?.uploadProgress != null) update(handle, nodeId) { it.copy(uploadProgress = null) }
+                        val immediate = current?.reasoning.isNullOrEmpty()
                         reasoningBuffer.append(event.text)
                         if (immediate) reasoningBuffer.flush()
                     }
                     is OpenAIStreamEvent.ReasoningSnapshot -> {
                         reasoningBuffer.clear()
-                        update(handle, nodeId) { it.copy(reasoning = event.text) }
+                        update(handle, nodeId) { it.copy(reasoning = event.text, uploadProgress = null) }
                     }
                     is OpenAIStreamEvent.TextDelta -> {
                         reasoningBuffer.flush()
-                        if (turnFor(handle.state.value, nodeId)?.isThinking == true) update(handle, nodeId) { it.copy(isThinking = false) }
+                        val current = turnFor(handle.state.value, nodeId)
+                        if (current?.isThinking == true || current?.uploadProgress != null) {
+                            update(handle, nodeId) { it.copy(isThinking = false, uploadProgress = null) }
+                        }
                         buffer.append(event.text)
                     }
                     is OpenAIStreamEvent.TextSnapshot -> {
                         reasoningBuffer.flush(); buffer.clear()
-                        update(handle, nodeId) { it.copy(answer = event.text, isThinking = false) }
+                        update(handle, nodeId) { it.copy(answer = event.text, isThinking = false, uploadProgress = null) }
                     }
                     is OpenAIStreamEvent.Completed -> {
                         reasoningBuffer.flush(); buffer.flush()
+                        update(handle, nodeId) { it.copy(uploadProgress = null) }
                         recordUsage(handle, nodeId, event.response, requestStartedAt)
                     }
-                    is OpenAIStreamEvent.SearchStatus -> update(handle, nodeId) { it.copy(searchStatus = event.status) }
+                    is OpenAIStreamEvent.SearchStatus -> update(handle, nodeId) { it.copy(searchStatus = event.status, uploadProgress = null) }
                     is OpenAIStreamEvent.Citation -> update(handle, nodeId) { it.copy(citations = (it.citations + event.source).distinct()) }
                     is OpenAIStreamEvent.ImageGenerated -> {
                         reasoningBuffer.flush()
-                        update(handle, nodeId) { it.copy(generatedImages = (it.generatedImages + event.value).distinctBy { image -> image.id }, isThinking = false) }
+                        update(handle, nodeId) {
+                            it.copy(
+                                generatedImages = (it.generatedImages + event.value).distinctBy { image -> image.id },
+                                isThinking = false,
+                                uploadProgress = null,
+                            )
+                        }
                     }
                     is OpenAIStreamEvent.ImageGenerationStatus -> {
                         reasoningBuffer.flush()
-                        update(handle, nodeId) { it.copy(imageGenerationStatus = event.status, isThinking = false) }
+                        update(handle, nodeId) { it.copy(imageGenerationStatus = event.status, isThinking = false, uploadProgress = null) }
                     }
                     is OpenAIStreamEvent.ResponseCheckpoint -> update(handle, nodeId) { it.copy(responseId = event.id) }
                     is OpenAIStreamEvent.RecoveryStatus -> update(handle, nodeId) { it.copy(
                         status = if (it.cancelRequested) TurnStatus.Cancelling else if (event.status != null) TurnStatus.Recovering else TurnStatus.Streaming,
-                        recoveryStatus = event.status) }
+                        recoveryStatus = event.status,
+                        uploadProgress = null) }
                     is OpenAIStreamEvent.EffortAdjusted -> {
                         update(handle, nodeId) { it.copy(ai = it.ai.copy(api = it.ai.api.copy(reasoningEffort = event.applied))) }
                         mutableEffortAdjustments.tryEmit(
@@ -286,7 +361,9 @@ class ChatRequestRunner(
                     is OpenAIStreamEvent.ResponsePayload -> Unit
                 }
                 val now = System.nanoTime()
-                if (event is OpenAIStreamEvent.ResponseCheckpoint || event is OpenAIStreamEvent.ImageGenerated || now - lastSave >= 1_000_000_000L) {
+                if (event !is OpenAIStreamEvent.UploadProgress &&
+                    (event is OpenAIStreamEvent.ResponseCheckpoint || event is OpenAIStreamEvent.ImageGenerated || now - lastSave >= 1_000_000_000L)
+                ) {
                     reasoningBuffer.flush(); buffer.flush(); save(handle); lastSave = now
                 }
             }
@@ -315,7 +392,14 @@ class ChatRequestRunner(
                 handle.saveMutex.withLock {
                     val finished = handle.mutableState.updateAndGet { saved ->
                         saved.updateNode(nodeId, System.currentTimeMillis()) {
-                            it.copy(status = status, isThinking = false, error = errorMessage, imageGenerationStatus = null, recoveryStatus = null)
+                            it.copy(
+                                status = status,
+                                isThinking = false,
+                                error = errorMessage,
+                                imageGenerationStatus = null,
+                                recoveryStatus = null,
+                                uploadProgress = null,
+                            )
                         }
                     }
                     try { history.save(finished) }
@@ -323,6 +407,55 @@ class ChatRequestRunner(
                 }
             }
         }
+    }
+
+    private suspend fun awaitPendingUploads(
+        handle: ActiveChatRequest,
+        nodeId: String?,
+        turn: ChatTurn,
+        pendingUploads: Map<String, PendingImageUpload>,
+    ): ChatMessage {
+        if (pendingUploads.isEmpty() || turn.user.images.isEmpty()) return turn.user
+        val endpointKey = turn.ai.api.remoteUploadEndpointKey() ?: return turn.user
+        val matching = turn.user.images.mapNotNull { image ->
+            if (image.remoteRef?.endpointKey == endpointKey) return@mapNotNull null
+            val pending = pendingUploads[image.url]?.takeIf { it.endpointKey == endpointKey } ?: return@mapNotNull null
+            image.url to pending
+        }
+        if (matching.isEmpty()) return turn.user
+        val resolvedRefs = HashMap<String, RemoteImageRef>()
+        coroutineScope {
+            val progressJob = launch {
+                combine(matching.map { it.second.progress }) { snapshots ->
+                    val active = snapshots.filterNotNull()
+                    if (active.isEmpty()) null
+                    else OpenAIStreamEvent.UploadProgress(
+                        sentBytes = active.sumOf { it.sentBytes },
+                        totalBytes = active.sumOf { it.totalBytes },
+                    )
+                }.collect { aggregate ->
+                    if (aggregate != null) {
+                        update(handle, nodeId) { it.copy(uploadProgress = aggregate) }
+                    }
+                }
+            }
+            try {
+                for ((url, pending) in matching) {
+                    val ref = try { pending.deferred.await() }
+                    catch (error: CancellationException) { throw error }
+                    catch (_: Exception) { null }
+                    if (ref != null) resolvedRefs[url] = ref
+                }
+            } finally {
+                progressJob.cancel()
+            }
+        }
+        update(handle, nodeId) { it.copy(uploadProgress = null) }
+        if (resolvedRefs.isEmpty()) return turn.user
+        val updatedImages = turn.user.images.map { image ->
+            resolvedRefs[image.url]?.let { ref -> image.copy(remoteRef = ref) } ?: image
+        }
+        return turn.user.copy(images = updatedImages)
     }
 
     private suspend fun OpenAIRequest.withOpenUiInstructions(ai: AiConfiguration): OpenAIRequest {

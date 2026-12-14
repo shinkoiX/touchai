@@ -78,7 +78,9 @@ import app.touchai.core.markdown.applyHighlightSpans
 import app.touchai.core.markdown.findHighlightRanges
 import app.touchai.core.openai.AuthenticationMethod
 import app.touchai.core.openai.OpenAIImage
+import app.touchai.core.openai.OpenAIStreamEvent
 import app.touchai.core.openai.wireServiceTier
+import java.util.Locale
 import app.touchai.core.openui.OpenUiDetector
 import app.touchai.core.openui.OpenUiMessage
 import app.touchai.core.openui.ImagePreviewDialog
@@ -125,10 +127,15 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     }
     LaunchedEffect(imageToLoad) {
         val uri = imageToLoad ?: return@LaunchedEffect
-        try { viewModel.attachImage(ImageProcessor.load(context, uri)) }
+        val isCamera = uri == cameraPhoto
+        try {
+            val loaded = ImageProcessor.load(context, uri)
+            val preferLossless = !isCamera && context.contentResolver.getType(uri).equals("image/png", ignoreCase = true)
+            viewModel.attachImage(loaded, preferLossless = preferLossless)
+        }
         catch (error: CancellationException) { throw error }
         catch (error: Exception) { viewModel.reportError("Could not load image: ${error.message}") }
-        if (uri == cameraPhoto) clearCameraPhoto()
+        if (isCamera) clearCameraPhoto()
         imageToLoad = null
     }
     LaunchedEffect(state.effortNotice) {
@@ -342,6 +349,7 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
                                 images.forEach { image -> key(image.id) {
                                     Attachment(image.preview!!, maxHeight = if (compact) 160.dp else if (images.size > 1) 240.dp else if (state.turns.isEmpty()) 440.dp else 280.dp,
                                         preparing = image.preparing, attached = image.attached, sequence = sendingSequence[image.id],
+                                        uploadProgress = image.uploadProgress, uploaded = image.uploaded,
                                         onCrop = { keyboard?.hide(); viewModel.openCrop(image.id) },
                                         onToggle = { viewModel.toggleImageAttachment(image.id) }, onDelete = { viewModel.removeImage(image.id) },
                                         modifier = Modifier.width(imageWidth))
@@ -995,7 +1003,8 @@ private fun UserMessage(
             border = if (activeMatch != null) BorderStroke(1.5.dp, Color(0xFFFFB300)) else null) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 turn.presetName?.let { Text(it, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold) }
-                turn.user.images.forEach { SentImage(it) }
+                val activeUpload = if (turn.isRunning) turn.uploadProgress else null
+                turn.user.images.forEach { SentImage(it, uploadProgress = activeUpload) }
                 if (turn.user.text.isNotBlank()) {
                     val activeOrdinal = remember(turn.user.text, highlightTerms, activeMatch) {
                         activeMatch?.let { match ->
@@ -1025,7 +1034,11 @@ private fun UserMessage(
 }
 
 @Composable
-private fun SentImage(image: OpenAIImage, description: String = "Attached image") {
+private fun SentImage(
+    image: OpenAIImage,
+    description: String = "Attached image",
+    uploadProgress: OpenAIStreamEvent.UploadProgress? = null,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var saving by remember(image) { mutableStateOf(false) }
@@ -1048,16 +1061,27 @@ private fun SentImage(image: OpenAIImage, description: String = "Attached image"
         catch (_: Exception) { imageError = "Could not decode the image." }
     }
     var expanded by remember(image) { mutableStateOf(false) }
+    val isUploading = uploadProgress != null && uploadProgress.totalBytes > 0L && uploadProgress.sentBytes < uploadProgress.totalBytes
     preview?.let { bitmap ->
+        val shape = MaterialTheme.shapes.medium
         Box {
             Image(remember(bitmap) { bitmap.asImageBitmap() }, description,
-                Modifier.sizeIn(minWidth = 128.dp, minHeight = 96.dp, maxWidth = 280.dp, maxHeight = 240.dp).clip(MaterialTheme.shapes.medium)
-                    .clickable { expanded = true }, contentScale = ContentScale.Fit)
-            Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f), contentColor = Color.White,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)) {
-                IconButton(onClick = save, enabled = !saving) {
-                    if (saving) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                    else AppIcon(R.drawable.ic_download, "Save picture", size = 20.dp)
+                Modifier.sizeIn(minWidth = 128.dp, minHeight = 96.dp, maxWidth = 280.dp, maxHeight = 240.dp).clip(shape)
+                    .clickable(enabled = !isUploading) { expanded = true }, contentScale = ContentScale.Fit)
+            if (isUploading) {
+                ImageUploadOverlay(
+                    progress = uploadProgress,
+                    preparing = false,
+                    shape = shape,
+                    modifier = Modifier.matchParentSize(),
+                )
+            } else {
+                Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f), contentColor = Color.White,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)) {
+                    IconButton(onClick = save, enabled = !saving) {
+                        if (saving) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                        else AppIcon(R.drawable.ic_download, "Save picture", size = 20.dp)
+                    }
                 }
             }
         }
@@ -1506,10 +1530,22 @@ private fun ReasoningSection(
 }
 
 @Composable
-private fun Attachment(bitmap: Bitmap, maxHeight: Dp, preparing: Boolean, attached: Boolean, sequence: Int?, onCrop: () -> Unit, onToggle: () -> Unit,
-    onDelete: () -> Unit, modifier: Modifier) {
+private fun Attachment(
+    bitmap: Bitmap,
+    maxHeight: Dp,
+    preparing: Boolean,
+    attached: Boolean,
+    sequence: Int?,
+    uploadProgress: OpenAIStreamEvent.UploadProgress?,
+    uploaded: Boolean,
+    onCrop: () -> Unit,
+    onToggle: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier,
+) {
     val shape = MaterialTheme.shapes.large
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val showOverlay = preparing || (uploadProgress != null && uploadProgress.totalBytes > 0L)
+    Box(modifier, contentAlignment = Alignment.Center) {
         Box {
             Image(remember(bitmap) { bitmap.asImageBitmap() }, "Image preview",
                 Modifier.heightIn(min = 96.dp, max = maxHeight).widthIn(min = 96.dp)
@@ -1521,6 +1557,27 @@ private fun Attachment(bitmap: Bitmap, maxHeight: Dp, preparing: Boolean, attach
                         stateDescription = if (sequence != null) "Send image $sequence" else "Not attached"
                     },
                 contentScale = ContentScale.Fit)
+            if (showOverlay) {
+                ImageUploadOverlay(
+                    progress = uploadProgress,
+                    preparing = preparing,
+                    shape = shape,
+                    modifier = Modifier.matchParentSize(),
+                )
+            } else if (uploaded && attached) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.6f),
+                    contentColor = Color.White,
+                    modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(24.dp).semantics {
+                        contentDescription = "Image uploaded"
+                    },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        AppIcon(R.drawable.ic_check, null, size = 14.dp, tint = Color.White)
+                    }
+                }
+            }
             Surface(onClick = onToggle, shape = CircleShape,
                 color = if (attached) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
                 contentColor = if (attached) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1543,7 +1600,6 @@ private fun Attachment(bitmap: Bitmap, maxHeight: Dp, preparing: Boolean, attach
                 Box(contentAlignment = Alignment.Center) { AppIcon(R.drawable.ic_crop, null, size = 20.dp) }
             }
         }
-        if (preparing) LinearProgressIndicator(Modifier.width(96.dp))
     }
 }
 
@@ -1710,5 +1766,85 @@ private fun BillingDetailRow(label: String, value: String, emphasize: Boolean = 
             fontWeight = if (emphasize) FontWeight.SemiBold else FontWeight.Medium,
             color = if (emphasize) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
         )
+    }
+}
+
+@Composable
+private fun ImageUploadOverlay(
+    progress: OpenAIStreamEvent.UploadProgress?,
+    preparing: Boolean,
+    shape: androidx.compose.ui.graphics.Shape,
+    modifier: Modifier = Modifier,
+) {
+    val total = progress?.totalBytes ?: 0L
+    val sent = progress?.sentBytes?.coerceIn(0L, total) ?: 0L
+    val determinate = !preparing && total > 0L && sent < total
+    val targetFraction = if (total > 0L) (sent.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    val animatedFraction by animateFloatAsState(targetFraction, label = "imageUploadOverlay")
+    val percent = (targetFraction * 100f).roundToInt().coerceIn(0, 100)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Color.Black.copy(alpha = 0.46f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(8.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(44.dp)) {
+                if (determinate) {
+                    CircularProgressIndicator(
+                        progress = { animatedFraction },
+                        modifier = Modifier.fillMaxSize(),
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.25f),
+                        strokeWidth = 3.dp,
+                        strokeCap = StrokeCap.Round,
+                    )
+                    Text(
+                        text = "$percent%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.25f),
+                        strokeWidth = 3.dp,
+                        strokeCap = StrokeCap.Round,
+                    )
+                }
+            }
+            if (determinate) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    contentColor = Color.White,
+                ) {
+                    Text(
+                        text = "${formatUploadBytes(sent)} / ${formatUploadBytes(total)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun formatUploadBytes(bytes: Long): String {
+    val clamped = bytes.coerceAtLeast(0L)
+    return if (clamped < 1024L * 1024L) {
+        val kb = (clamped / 1024.0).roundToInt()
+        "$kb KB"
+    } else {
+        String.format(Locale.US, "%.1f MB", clamped / (1024.0 * 1024.0))
     }
 }

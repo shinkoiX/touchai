@@ -1,24 +1,28 @@
 package app.touchai.android
 
 import app.touchai.core.openai.OpenAIImage
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.*
 
 class ChatHistoryArchive(private val history: ChatHistoryRepository) {
+    @OptIn(ExperimentalSerializationApi::class)
     suspend fun exportTo(output: OutputStream, range: ExportDateRange? = null): Int = withContext(Dispatchers.IO) {
-        output.bufferedWriter().use { writer ->
+        BufferedOutputStream(output).use { stream ->
             val all = history.list()
             val entries = if (range == null) all else {
                 val ids = collapsePairedEntries(all).filter { it.updatedAt in range }
                     .flatMap { listOfNotNull(it.id, it.pairedChatId) }.toHashSet()
                 all.filter { it.id in ids }
             }
-            writer.append("{\"format\":\"touchai-chat-history\",\"chats\":[")
+            stream.write("{\"format\":\"touchai-chat-history\",\"chats\":[".toByteArray(Charsets.UTF_8))
             entries.forEachIndexed { index, entry ->
                 val chat = history.load(entry.id)
                 val body = encodeChatBody(chat.selectedPreset, chat.turns, chat.tree, chat.pairedChatId, chat.pairSlot) { null }
@@ -27,17 +31,18 @@ class ChatHistoryArchive(private val history: ChatHistoryRepository) {
                     put("updatedAt", chat.updatedAt)
                     body.forEach { (key, element) -> put(key, element) }
                 }
-                if (index > 0) writer.append(',')
-                writer.append(value.toString())
+                if (index > 0) stream.write(','.code)
+                Json.encodeToStream(JsonObject.serializer(), value, stream)
             }
-            writer.append("]}")
+            stream.write("]}".toByteArray(Charsets.UTF_8))
             entries.size
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     suspend fun importFrom(input: InputStream, validateImage: suspend (OpenAIImage) -> Unit): Int =
         withContext(Dispatchers.IO) {
-            val archive = input.bufferedReader().use { Json.parseToJsonElement(it.readText()).jsonObject }
+            val archive = BufferedInputStream(input).use { Json.decodeFromStream(JsonElement.serializer(), it).jsonObject }
             require(archive.getValue("format").jsonPrimitive.content == "touchai-chat-history") { "Choose a TouchAI history export." }
             // Decode and validate the entire external file before writing any conversations.
             val idMap = HashMap<String, String>()

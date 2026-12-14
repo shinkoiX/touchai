@@ -19,6 +19,12 @@ data class RequestLogRecord(val id: String, val startedAt: Long, val data: JsonO
 
 /** Records request metadata and full response output, with credentials redacted. */
 class LoggingChatClient(private val client: ChatClient, private val logs: RequestLogSink) : ChatClient {
+    override suspend fun uploadImage(
+        config: OpenAIModelConfig,
+        image: OpenAIImage,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? = client.uploadImage(config, image, onProgress)
+
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
         val started = System.nanoTime()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000

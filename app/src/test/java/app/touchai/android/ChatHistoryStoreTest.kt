@@ -241,11 +241,18 @@ class ChatHistoryStoreTest {
         val chat = SavedChat("branched", 400L, "explain", tree.activeTurns(), tree)
         store.save(chat)
 
-        // Ensure base64 image data on the latest path is stored once via turnIndex, not duplicated.
+        // Ensure large base64 images are externalized into blobs/ and the latest-path blob ref is not duplicated in tree.
         val rawJsonl = directory.resolve("branched.jsonl").readText()
         assertFalse(rawJsonl.contains("history-secret"))
-        val markerCount = Regex("data:image/png;base64,BBBB").findAll(rawJsonl).count()
-        assertEquals("Generated image on latest path must not be duplicated in tree", 1, markerCount)
+        assertFalse(rawJsonl.contains("BBBB"))
+        val blobFiles = directory.resolve("blobs/branched").listFiles()?.map { it.name }.orEmpty()
+        assertEquals(1, blobFiles.size)
+        val blobRefsInJsonl = Regex("blob:[0-9a-f]{64}\\.png").findAll(rawJsonl).toList()
+        assertEquals(
+            "Generated image on latest path must be referenced once via turnIndex, not duplicated in tree",
+            1,
+            blobRefsInJsonl.size,
+        )
 
         // Warm search indexes ONLY the latest version.
         assertEquals(listOf("branched"), store.search("Fresh latest-branch").map { it.entry.id })
@@ -278,5 +285,80 @@ class ChatHistoryStoreTest {
         val importedChat = importedStore.load(importedStore.list().single().id)
         assertEquals(4, importedChat.tree!!.nodes.size)
         assertEquals(listOf("Fresh latest-branch answer", "Latest subtree reply"), importedChat.latestTurns.map { it.answer })
+    }
+
+    @Test fun externalizesImageBlobsCleansUpOrphansAndDeletesBlobDirectory() = runBlocking {
+        val directory = temporaryFolder.newFolder()
+        val store = ChatHistoryStore(directory, cipher)
+        val webpImage = OpenAIImage("data:image/webp;base64," + "C".repeat(120_000))
+        val chat = SavedChat(
+            "blob-chat",
+            100L,
+            "explain",
+            listOf(
+                turn.copy(
+                    user = ChatMessage(MessageRole.User, "中文拍照测试", listOf(webpImage)),
+                    answer = "初始回复",
+                ),
+            ),
+        )
+        store.save(chat)
+
+        val jsonlFile = directory.resolve("blob-chat.jsonl")
+        assertTrue("Expected compact .jsonl without inline base64, got ${jsonlFile.length()} bytes", jsonlFile.length() < 8_192)
+        assertFalse(jsonlFile.readText().contains("CCCC"))
+        assertFalse(jsonlFile.readText().contains("BBBB"))
+        val blobDir = directory.resolve("blobs/blob-chat")
+        assertEquals(2, blobDir.listFiles()?.size)
+        assertTrue(blobDir.listFiles()!!.any { it.name.endsWith(".webp") })
+        assertTrue(blobDir.listFiles()!!.any { it.name.endsWith(".png") })
+        assertEquals(chat, ChatHistoryStore(directory, cipher).load("blob-chat"))
+
+        // Streaming update reusing the same image instances keeps blobs intact and updates text cleanly.
+        val streamed = chat.copy(updatedAt = 200L, turns = listOf(chat.turns.single().copy(answer = "流式更新后的回复")))
+        store.save(streamed)
+        assertEquals(2, blobDir.listFiles()?.size)
+        assertEquals(streamed, ChatHistoryStore(directory, cipher).load("blob-chat"))
+
+        // Removing generatedImages prunes the orphaned blob immediately.
+        val pruned = streamed.copy(updatedAt = 300L, turns = listOf(streamed.turns.single().copy(generatedImages = emptyList())))
+        store.save(pruned)
+        assertEquals(1, blobDir.listFiles()?.size)
+        assertEquals(pruned, ChatHistoryStore(directory, cipher).load("blob-chat"))
+
+        // Deleting the chat removes both the .jsonl file and its blob directory.
+        store.delete("blob-chat")
+        assertFalse(jsonlFile.exists())
+        assertFalse(blobDir.exists())
+    }
+
+    @Test fun loadsLegacyInlineBase64JsonlAndMigratesToBlobsOnResave() = runBlocking {
+        val directory = temporaryFolder.newFolder()
+        val legacyTurn = turn.copy(
+            user = ChatMessage(MessageRole.User, "旧版本内联图片对话", listOf(OpenAIImage("data:image/jpeg;base64," + "A".repeat(40_000)))),
+            answer = "旧版本中文回答",
+            generatedImages = emptyList(),
+        )
+        val header = """{"id":"legacy-inline","title":"旧版本内联图片对话","updatedAt":500,"turnCount":1,"pending":false}"""
+        val body = encodeChatBody("explain", listOf(legacyTurn), null, null, null) {
+            cipher.encrypt(it.ai.api.apiKey)
+        }.toString()
+        val legacyFile = directory.resolve("legacy-inline.jsonl")
+        legacyFile.writeText("$header\n$body")
+        assertTrue(legacyFile.readText().contains("data:image/jpeg;base64,AAAA"))
+        assertFalse(directory.resolve("blobs/legacy-inline").exists())
+
+        val store = ChatHistoryStore(directory, cipher)
+        val loaded = store.load("legacy-inline")
+        assertEquals(SavedChat("legacy-inline", 500L, "explain", listOf(legacyTurn)), loaded)
+
+        // Saving the loaded legacy chat migrates inline base64 out to blobs/ transparently.
+        val updated = loaded.copy(updatedAt = 600L)
+        store.save(updated)
+        assertFalse(legacyFile.readText().contains("AAAA"))
+        val migratedBlobs = directory.resolve("blobs/legacy-inline").listFiles().orEmpty()
+        assertEquals(1, migratedBlobs.size)
+        assertTrue(migratedBlobs.single().name.endsWith(".jpg"))
+        assertEquals(updated, ChatHistoryStore(directory, cipher).load("legacy-inline"))
     }
 }

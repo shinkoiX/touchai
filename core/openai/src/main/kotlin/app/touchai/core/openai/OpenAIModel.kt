@@ -4,13 +4,27 @@ import io.ktor.client.HttpClient
 import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.request.*
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
+import io.ktor.http.content.ByteArrayContent
+import io.ktor.http.content.OutgoingContent
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
+import io.ktor.utils.io.writeFully
+import io.ktor.utils.io.writer
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.Base64
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -19,10 +33,83 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 
 class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
+    override suspend fun uploadImage(
+        config: OpenAIModelConfig,
+        image: OpenAIImage,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? {
+        val endpointKey = config.remoteUploadEndpointKey() ?: return null
+        val parsed = decodeInlineImage(image.url) ?: return null
+        return try {
+            when (config.requestProtocol) {
+                ApiProtocol.Gemini -> uploadGeminiImage(config, parsed, endpointKey, onProgress)
+                ApiProtocol.Responses -> uploadOpenAiImage(config, parsed, endpointKey, onProgress)
+                ApiProtocol.ChatCompletions -> null
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun uploadGeminiImage(
+        config: OpenAIModelConfig,
+        image: DecodedInlineImage,
+        endpointKey: String,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? {
+        val uploadUrl = buildGeminiUploadUrl(config.baseUrl) ?: return null
+        onProgress(0L, image.bytes.size.toLong())
+        val response = coroutineScope {
+            httpClient.post(uploadUrl) {
+                authorize(config)
+                timeout { requestTimeoutMillis = maxOf(config.timeoutMillis, 120_000L) }
+                setBody(ProgressReadChannelContent(image.bytes, ContentType.parse(image.mimeType), this@coroutineScope, onProgress))
+            }
+        }
+        if (!response.status.isSuccess()) return null
+        val fileObj = Json.parseToJsonElement(response.bodyAsText()).jsonObject["file"] as? JsonObject ?: return null
+        val uri = fileObj.string("uri")?.takeIf(String::isNotBlank) ?: return null
+        val resolvedMime = fileObj.string("mimeType")?.takeIf(String::isNotBlank) ?: image.mimeType
+        return RemoteImageRef(RemoteImageKind.GeminiFileUri, uri, resolvedMime, endpointKey)
+    }
+
+    private suspend fun uploadOpenAiImage(
+        config: OpenAIModelConfig,
+        image: DecodedInlineImage,
+        endpointKey: String,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? {
+        val uploadUrl = "${config.baseUrl.trim().trimEnd('/')}/files"
+        val boundary = "----TouchAiUpload${UUID.randomUUID().toString().replace("-", "")}"
+        val multipartBytes = buildMultipartVisionFile(boundary, image)
+        onProgress(0L, multipartBytes.size.toLong())
+        val response = coroutineScope {
+            httpClient.post(uploadUrl) {
+                authorize(config)
+                timeout { requestTimeoutMillis = maxOf(config.timeoutMillis, 120_000L) }
+                setBody(
+                    ProgressReadChannelContent(
+                        multipartBytes,
+                        ContentType.MultiPart.FormData.withParameter("boundary", boundary),
+                        this@coroutineScope,
+                        onProgress,
+                    ),
+                )
+            }
+        }
+        if (!response.status.isSuccess()) return null
+        val id = Json.parseToJsonElement(response.bodyAsText()).jsonObject.string("id")?.takeIf(String::isNotBlank) ?: return null
+        return RemoteImageRef(RemoteImageKind.OpenAiFileId, id, image.mimeType, endpointKey)
+    }
+
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest): Flow<OpenAIStreamEvent> = flow {
         var responseId = request.resumeResponseId
         if (responseId != null) {
@@ -64,14 +151,18 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
             var rejectedSummary = false
             var rejectedStreamUsage = false
             var rejectedPreviousInteraction = false
+            var rejectedRemoteImageRef = false
             var rejectedEffortBody: String? = null
             var rejectedTierBody: String? = null
+            val allowRemoteImageFallback = attempts < maxAttempts &&
+                currentRequest.messages.any { m -> m.images.any { it.remoteRef != null } }
             streamWithBody(
                 config = currentConfig,
                 requestBody = bodyWithSummary,
                 allowSummaryFallback = allowSummaryFallback,
                 allowStreamUsageFallback = allowStreamUsageFallback,
                 allowPreviousInteractionFallback = allowPreviousInteractionFallback,
+                allowRemoteImageFallback = allowRemoteImageFallback,
                 allowEffortFallback = currentConfig.reasoningEffort != null && attempts < maxAttempts,
                 allowServiceTierFallback = currentConfig.authentication != AuthenticationMethod.ChatGpt &&
                     wireServiceTier(currentConfig.requestProtocol, currentConfig.serviceTier) != null && attempts < maxAttempts,
@@ -87,10 +178,20 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                 onSummaryRejected = { rejectedSummary = true },
                 onStreamUsageRejected = { rejectedStreamUsage = true },
                 onPreviousInteractionRejected = { rejectedPreviousInteraction = true },
+                onRemoteImageRejected = { rejectedRemoteImageRef = true },
                 onEffortRejected = { rejectedEffortBody = it },
                 onServiceTierRejected = { rejectedTierBody = it },
                 onCheckpoint = onCheckpoint,
             )
+            if (rejectedRemoteImageRef) {
+                currentRequest = currentRequest.copy(
+                    messages = currentRequest.messages.map { message ->
+                        if (message.images.isEmpty()) message
+                        else message.copy(images = message.images.map { it.copy(remoteRef = null) })
+                    },
+                )
+                continue
+            }
             if (rejectedPreviousInteraction) {
                 currentRequest = currentRequest.copy(previousInteractionId = null)
                 continue
@@ -131,30 +232,75 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         }
     }
 
+    private suspend fun FlowCollector<OpenAIStreamEvent>.postStreaming(
+        config: OpenAIModelConfig,
+        payloadBytes: ByteArray,
+        handle: suspend FlowCollector<OpenAIStreamEvent>.(HttpResponse) -> Unit,
+    ) {
+        if (payloadBytes.size < UPLOAD_PROGRESS_MIN_BYTES) {
+            httpClient.preparePost(buildRequestUrl(config)) {
+                authorize(config)
+                accept(ContentType.Text.EventStream)
+                timeout { requestTimeoutMillis = config.timeoutMillis }
+                setBody(ByteArrayContent(payloadBytes, ContentType.Application.Json))
+            }.execute { response -> handle(this, response) }
+            return
+        }
+        val totalBytes = payloadBytes.size.toLong()
+        emit(OpenAIStreamEvent.UploadProgress(0L, totalBytes))
+        val progressChannel = Channel<OpenAIStreamEvent.UploadProgress>(Channel.CONFLATED)
+        val eventChannel = Channel<OpenAIStreamEvent>(Channel.RENDEZVOUS)
+        coroutineScope {
+            val worker = async {
+                try {
+                    httpClient.preparePost(buildRequestUrl(config)) {
+                        authorize(config)
+                        accept(ContentType.Text.EventStream)
+                        timeout { requestTimeoutMillis = config.timeoutMillis }
+                        setBody(ProgressReadChannelContent(payloadBytes, ContentType.Application.Json, this@async) { sent, total ->
+                            progressChannel.trySend(OpenAIStreamEvent.UploadProgress(sent, total))
+                        })
+                    }.execute { response ->
+                        progressChannel.close()
+                        val emitter = FlowCollector<OpenAIStreamEvent> { eventChannel.send(it) }
+                        handle(emitter, response)
+                    }
+                } finally {
+                    progressChannel.close()
+                    eventChannel.close()
+                }
+            }
+            try {
+                for (progress in progressChannel) emit(progress)
+                for (event in eventChannel) emit(event)
+                worker.await()
+            } catch (error: Throwable) {
+                worker.cancel()
+                throw error
+            }
+        }
+    }
+
     private suspend fun FlowCollector<OpenAIStreamEvent>.streamWithBody(
         config: OpenAIModelConfig,
         requestBody: JsonObject,
         allowSummaryFallback: Boolean,
         allowStreamUsageFallback: Boolean,
         allowPreviousInteractionFallback: Boolean,
+        allowRemoteImageFallback: Boolean,
         allowEffortFallback: Boolean,
         allowServiceTierFallback: Boolean,
-        onConnected: suspend () -> Unit,
+        onConnected: suspend FlowCollector<OpenAIStreamEvent>.() -> Unit,
         onSummaryRejected: () -> Unit,
         onStreamUsageRejected: () -> Unit,
         onPreviousInteractionRejected: () -> Unit,
+        onRemoteImageRejected: () -> Unit,
         onEffortRejected: (String) -> Unit,
         onServiceTierRejected: (String) -> Unit,
         onCheckpoint: (String) -> Unit,
     ) {
         var responseId: String? = null
-        httpClient.preparePost(buildRequestUrl(config)) {
-            authorize(config)
-            accept(ContentType.Text.EventStream)
-            contentType(ContentType.Application.Json)
-            timeout { requestTimeoutMillis = config.timeoutMillis }
-            setBody(requestBody.toString())
-        }.execute { response ->
+        postStreaming(config, encodeJsonUtf8(requestBody)) execute@{ response ->
             if (!response.status.isSuccess()) {
                 val body = response.bodyAsText()
                 if (allowPreviousInteractionFallback &&
@@ -181,6 +327,12 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                         onSummaryRejected()
                         return@execute
                     }
+                }
+                if (allowRemoteImageFallback &&
+                    (response.status == HttpStatusCode.BadRequest || response.status == HttpStatusCode.NotFound)
+                ) {
+                    onRemoteImageRejected()
+                    return@execute
                 }
                 emit(OpenAIStreamEvent.ResponsePayload(JsonPrimitive(body)))
                 val message = errorMessage(body) ?: response.status.description.takeIf(String::isNotBlank)
@@ -405,6 +557,7 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
                 is OpenAIStreamEvent.TextSnapshot -> { text.clear(); text.append(event.text) }
                 is OpenAIStreamEvent.Completed -> response = event.response
                 is OpenAIStreamEvent.ImageGenerated -> images += event.value
+                is OpenAIStreamEvent.UploadProgress,
                 is OpenAIStreamEvent.ThinkingStarted,
                 is OpenAIStreamEvent.SearchStatus, is OpenAIStreamEvent.Citation,
                 is OpenAIStreamEvent.ImageGenerationStatus, is OpenAIStreamEvent.ResponsePayload,
@@ -777,4 +930,80 @@ private fun parseCitations(value: JsonElement?, textOffset: Int? = 0): List<WebC
     WebCitation(url, citation.string("title") ?: uri.host,
         textOffset?.let { offset -> (citation["start_index"] as? JsonPrimitive)?.intOrNull?.plus(offset) },
         textOffset?.let { offset -> (citation["end_index"] as? JsonPrimitive)?.intOrNull?.plus(offset) })
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+private fun encodeJsonUtf8(value: JsonObject): ByteArray = ByteArrayOutputStream().apply {
+    Json.encodeToStream(JsonObject.serializer(), value, this)
+}.toByteArray()
+
+private const val UPLOAD_PROGRESS_MIN_BYTES = 64 * 1024
+private const val UPLOAD_CHUNK_BYTES = 16 * 1024
+private const val UPLOAD_PROGRESS_INTERVAL_NANOS = 80_000_000L
+
+private data class DecodedInlineImage(val mimeType: String, val extension: String, val bytes: ByteArray)
+
+private fun decodeInlineImage(url: String): DecodedInlineImage? {
+    if (!url.startsWith("data:image/")) return null
+    val marker = url.indexOf(";base64,", startIndex = "data:image/".length)
+    if (marker < 0) return null
+    val subtype = url.substring("data:image/".length, marker)
+    val ext = when (subtype) {
+        "png" -> "png"
+        "jpeg" -> "jpg"
+        "webp" -> "webp"
+        "gif" -> "gif"
+        else -> return null
+    }
+    val payload = url.substring(marker + ";base64,".length)
+    if (payload.isEmpty()) return null
+    val bytes = try { Base64.getDecoder().decode(payload) } catch (_: IllegalArgumentException) { return null }
+    return DecodedInlineImage("image/$subtype", ext, bytes)
+}
+
+internal fun buildGeminiUploadUrl(baseUrl: String): String? {
+    val trimmed = baseUrl.trim().trimEnd('/')
+    val versionIdx = trimmed.lastIndexOf("/v1")
+    if (versionIdx < 0) return null
+    return "${trimmed.substring(0, versionIdx)}/upload${trimmed.substring(versionIdx)}/files?uploadType=media"
+}
+
+private fun buildMultipartVisionFile(boundary: String, image: DecodedInlineImage): ByteArray {
+    val out = ByteArrayOutputStream()
+    fun writeAscii(text: String) = out.write(text.toByteArray(Charsets.UTF_8))
+    writeAscii("--$boundary\r\n")
+    writeAscii("Content-Disposition: form-data; name=\"purpose\"\r\n\r\n")
+    writeAscii("vision\r\n")
+    writeAscii("--$boundary\r\n")
+    writeAscii("Content-Disposition: form-data; name=\"file\"; filename=\"image.${image.extension}\"\r\n")
+    writeAscii("Content-Type: ${image.mimeType}\r\n\r\n")
+    out.write(image.bytes)
+    writeAscii("\r\n--$boundary--\r\n")
+    return out.toByteArray()
+}
+
+private class ProgressReadChannelContent(
+    private val bytes: ByteArray,
+    override val contentType: ContentType,
+    private val scope: CoroutineScope,
+    private val onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+) : OutgoingContent.ReadChannelContent() {
+    override val contentLength: Long = bytes.size.toLong()
+
+    override fun readFrom(): ByteReadChannel = scope.writer(Dispatchers.IO, autoFlush = true) {
+        val total = bytes.size.toLong()
+        var offset = 0
+        var lastReport = System.nanoTime()
+        while (offset < bytes.size) {
+            val count = minOf(UPLOAD_CHUNK_BYTES, bytes.size - offset)
+            channel.writeFully(bytes, offset, offset + count)
+            channel.flush()
+            offset += count
+            val now = System.nanoTime()
+            if (offset == bytes.size || now - lastReport >= UPLOAD_PROGRESS_INTERVAL_NANOS) {
+                onProgress(offset.toLong(), total)
+                lastReport = now
+            }
+        }
+    }.channel
 }

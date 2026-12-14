@@ -17,6 +17,10 @@ import kotlin.math.roundToInt
 data class PreparedImage(val input: OpenAIImage, val preview: Bitmap)
 
 object ImageProcessor {
+    private const val WEBP_LOSSLESS_EFFORT = 75
+    private const val WEBP_ORIGINAL_LOSSY_QUALITY = 92
+    private const val MAX_LOSSLESS_BYTES = 6 * 1024 * 1024
+
     suspend fun decode(image: OpenAIImage, maxEdge: Int): Bitmap = withContext(Dispatchers.Default) {
         val bytes = Base64.getDecoder().decode(image.url.substringAfter(','))
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -26,21 +30,43 @@ object ImageProcessor {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: throw IOException("The image cannot be decoded.")
     }
 
-    suspend fun prepare(bitmap: Bitmap, crop: ImageCrop, quality: ImageQuality): PreparedImage = withContext(Dispatchers.Default) {
+    suspend fun prepare(
+        bitmap: Bitmap,
+        crop: ImageCrop,
+        quality: ImageQuality,
+        preferLossless: Boolean = true,
+    ): PreparedImage = withContext(Dispatchers.Default) {
         val area = crop.pixels(bitmap.width, bitmap.height)
-        val cropped = Bitmap.createBitmap(bitmap, area.x, area.y, area.width, area.height)
+        val isFullBitmap = area.x == 0 && area.y == 0 && area.width == bitmap.width && area.height == bitmap.height
+        val cropped = if (isFullBitmap) bitmap else Bitmap.createBitmap(bitmap, area.x, area.y, area.width, area.height)
         val maximum = quality.maxEdge
         val resized = if (maximum != null && maxOf(cropped.width, cropped.height) > maximum) {
             val scale = maximum.toFloat() / maxOf(cropped.width, cropped.height)
-            cropped.scale((cropped.width * scale).roundToInt().coerceAtLeast(1),
-                (cropped.height * scale).roundToInt().coerceAtLeast(1), true)
+            val scaled = cropped.scale(
+                (cropped.width * scale).roundToInt().coerceAtLeast(1),
+                (cropped.height * scale).roundToInt().coerceAtLeast(1),
+                true,
+            )
+            if (cropped !== bitmap) cropped.recycle()
+            scaled
         } else cropped
-        val lossless = quality == ImageQuality.Original
-        val bytes = ByteArrayOutputStream().use { output ->
-            resized.compress(if (lossless) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, quality.jpegQuality, output)
+        val bytes = encodeWebp(resized, quality, preferLossless)
+        PreparedImage(OpenAIImage("data:image/webp;base64,${Base64.getEncoder().encodeToString(bytes)}"), resized)
+    }
+
+    private fun encodeWebp(bitmap: Bitmap, quality: ImageQuality, preferLossless: Boolean): ByteArray {
+        if (quality == ImageQuality.Original && preferLossless) {
+            val losslessBytes = ByteArrayOutputStream().use { output ->
+                bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, WEBP_LOSSLESS_EFFORT, output)
+                output.toByteArray()
+            }
+            if (losslessBytes.size <= MAX_LOSSLESS_BYTES) return losslessBytes
+        }
+        val lossyQuality = if (quality == ImageQuality.Original) WEBP_ORIGINAL_LOSSY_QUALITY else quality.jpegQuality
+        return ByteArrayOutputStream().use { output ->
+            bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, lossyQuality, output)
             output.toByteArray()
         }
-        PreparedImage(OpenAIImage("data:image/${if (lossless) "png" else "jpeg"};base64,${Base64.getEncoder().encodeToString(bytes)}"), resized)
     }
 
     suspend fun load(context: Context, uri: Uri): Bitmap = withContext(Dispatchers.IO) {

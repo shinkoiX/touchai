@@ -3,10 +3,14 @@ package app.touchai.android
 import app.touchai.core.openai.*
 import kotlinx.serialization.json.*
 
-internal fun encodeChatTurn(turn: ChatTurn, encryptedApiKey: String? = null) = buildJsonObject {
+internal fun encodeChatTurn(
+    turn: ChatTurn,
+    encryptedApiKey: String? = null,
+    encodeImageUrl: (String) -> String = { it },
+) = buildJsonObject {
     put("text", turn.user.text)
     putJsonArray("images") { turn.user.images.forEach { image -> add(buildJsonObject {
-        put("url", image.url); put("detail", image.detail)
+        put("url", encodeImageUrl(image.url)); put("detail", image.detail)
     }) } }
     put("presetName", turn.presetName); put("answer", turn.answer)
     if (turn.reasoning.isNotEmpty()) put("reasoning", turn.reasoning)
@@ -16,7 +20,7 @@ internal fun encodeChatTurn(turn: ChatTurn, encryptedApiKey: String? = null) = b
     }
     put("error", turn.error); put("searchStatus", turn.searchStatus)
     putJsonArray("generatedImages") { turn.generatedImages.forEach { output -> add(buildJsonObject {
-        put("id", output.id); put("url", output.image.url); put("detail", output.image.detail)
+        put("id", output.id); put("url", encodeImageUrl(output.image.url)); put("detail", output.image.detail)
     }) } }
     putJsonArray("citations") { turn.citations.forEach { citation -> add(buildJsonObject {
         put("url", citation.url); put("title", citation.title); put("startIndex", citation.startIndex); put("endIndex", citation.endIndex)
@@ -36,12 +40,16 @@ internal fun encodeChatTurn(turn: ChatTurn, encryptedApiKey: String? = null) = b
     }
 }
 
-internal fun decodeChatTurn(value: JsonObject, apiKey: String): ChatTurn {
+internal fun decodeChatTurn(
+    value: JsonObject,
+    apiKey: String,
+    decodeImageUrl: (String) -> String = { it },
+): ChatTurn {
     val ai = value.getValue("ai").jsonObject
     val status = TurnStatus.valueOf(value.string("status"))
     return ChatTurn(
         user = ChatMessage(MessageRole.User, value.string("text"), value.getValue("images").jsonArray.map { item ->
-            item.jsonObject.let { OpenAIImage(it.string("url"), it.string("detail")) }
+            item.jsonObject.let { OpenAIImage(decodeImageUrl(it.string("url")), it.string("detail")) }
         }),
         ai = AiConfiguration(OpenAIModelConfig(
             apiKey = apiKey, model = ai.string("model"), baseUrl = ai.string("baseUrl"),
@@ -59,7 +67,7 @@ internal fun decodeChatTurn(value: JsonObject, apiKey: String): ChatTurn {
         cancelRequested = value["cancelRequested"]?.jsonPrimitive?.boolean ?: false,
         error = value.optionalString("error"), searchStatus = value.optionalString("searchStatus"),
         generatedImages = (value["generatedImages"] as? JsonArray).orEmpty().map { item -> item.jsonObject.let {
-            GeneratedImage(it.string("id"), OpenAIImage(it.string("url"), it.string("detail")))
+            GeneratedImage(it.string("id"), OpenAIImage(decodeImageUrl(it.string("url")), it.string("detail")))
         } },
         citations = value.getValue("citations").jsonArray.map { item -> item.jsonObject.let {
             WebCitation(it.string("url"), it.string("title"), it.getValue("startIndex").jsonPrimitive.intOrNull,
@@ -90,6 +98,7 @@ internal fun encodeChatBody(
     tree: ChatTree?,
     pairedChatId: String? = null,
     pairSlot: Int? = null,
+    encodeImageUrl: (String) -> String = { it },
     encryptApiKey: (ChatTurn) -> String?,
 ): JsonObject = buildJsonObject {
     put("selectedPreset", selectedPreset)
@@ -98,7 +107,7 @@ internal fun encodeChatBody(
     val branchedTree = tree?.takeIf { it.hasBranches }
     val latestPath = branchedTree?.latestPath()
     val latestTurns = latestPath?.map { it.turn } ?: turns
-    putJsonArray("turns") { latestTurns.forEach { add(encodeChatTurn(it, encryptApiKey(it))) } }
+    putJsonArray("turns") { latestTurns.forEach { add(encodeChatTurn(it, encryptApiKey(it), encodeImageUrl)) } }
     if (branchedTree != null && latestPath != null) {
         val latestIndexById = latestPath.mapIndexed { index, node -> node.id to index }.toMap()
         putJsonObject("tree") {
@@ -113,7 +122,7 @@ internal fun encodeChatBody(
                         if (latestIdx != null) {
                             put("turnIndex", latestIdx)
                         } else {
-                            put("turn", encodeChatTurn(node.turn, encryptApiKey(node.turn)))
+                            put("turn", encodeChatTurn(node.turn, encryptApiKey(node.turn), encodeImageUrl))
                         }
                     })
                 }
@@ -124,6 +133,7 @@ internal fun encodeChatBody(
 
 internal fun decodeChatBody(
     body: JsonObject,
+    decodeImageUrl: (String) -> String = { it },
     decryptApiKey: (JsonObject) -> String,
 ): DecodedChatBody {
     val selectedPreset = body.optionalString("selectedPreset")
@@ -131,7 +141,7 @@ internal fun decodeChatBody(
     val pairSlot = body["pairSlot"]?.jsonPrimitive?.intOrNull
     val latestTurns = body.getValue("turns").jsonArray.map { item ->
         val obj = item.jsonObject
-        decodeChatTurn(obj, decryptApiKey(obj))
+        decodeChatTurn(obj, decryptApiKey(obj), decodeImageUrl)
     }
     val treeObj = body["tree"] as? JsonObject
     if (treeObj != null) {
@@ -142,7 +152,7 @@ internal fun decodeChatBody(
                 latestTurns[turnIndex]
             } else {
                 val turnJson = obj.getValue("turn").jsonObject
-                decodeChatTurn(turnJson, decryptApiKey(turnJson))
+                decodeChatTurn(turnJson, decryptApiKey(turnJson), decodeImageUrl)
             }
             ChatTreeNode(
                 id = obj.string("id"),

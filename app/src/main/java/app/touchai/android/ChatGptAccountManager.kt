@@ -109,6 +109,14 @@ class ChatGptAccountManager(private val store: ChatGptAccountStore, val oauth: C
 
 /** Resolve credentials immediately before logging/dispatch; never copy them into chat history. */
 class ChatGptChatClient(private val delegate: ChatClient, private val accounts: ChatGptAccountManager) : ChatClient {
+    override suspend fun uploadImage(
+        config: OpenAIModelConfig,
+        image: OpenAIImage,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? = if (config.authentication == AuthenticationMethod.ApiKey) {
+        delegate.uploadImage(config, image, onProgress)
+    } else null
+
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest): Flow<OpenAIStreamEvent> = flow {
         if (config.authentication == AuthenticationMethod.ApiKey) emitAll(delegate.stream(config, request))
         else accounts.authorized(config.chatGptAccountId ?: error("Select a ChatGPT account in Settings.")) { token ->

@@ -338,4 +338,82 @@ class ChatRequestRunnerTest {
             assertEquals(listOf("Reply", "Reply", "Reply"), recovered.map { it.answer })
         }
     }
+
+    @Test fun uploadProgressUpdatesTurnStateAndClearsWhenOutputStarts() = runTest {
+        val releaseStream = CompletableDeferred<Unit>()
+        val client = object : ChatClient {
+            override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
+                emit(OpenAIStreamEvent.UploadProgress(0L, 2_000_000L))
+                emit(OpenAIStreamEvent.UploadProgress(1_000_000L, 2_000_000L))
+                releaseStream.await()
+                emit(OpenAIStreamEvent.TextDelta("Done"))
+                emit(OpenAIStreamEvent.Completed(JsonObject(emptyMap())))
+            }
+        }
+        val handle = runner(client).start(chat("upload-chat"))
+        runCurrent()
+
+        assertEquals(OpenAIStreamEvent.UploadProgress(1_000_000L, 2_000_000L), handle.state.value.turns.single().uploadProgress)
+        releaseStream.complete(Unit)
+        advanceUntilIdle()
+
+        val finalTurn = handle.state.value.turns.single()
+        assertNull(finalTurn.uploadProgress)
+        assertEquals("Done", finalTurn.answer)
+        assertEquals(TurnStatus.Completed, finalTurn.status)
+        assertEquals("512 KB", formatUploadBytes(512L * 1024L))
+        assertEquals("2.5 MB", formatUploadBytes((2.5 * 1024 * 1024).toLong()))
+    }
+
+    @Test fun handoffPendingPreUploadForwardsProgressAndAttachesRemoteRefBeforeStream() = runTest {
+        val uploadStarted = CompletableDeferred<Unit>()
+        val finishUpload = CompletableDeferred<Unit>()
+        val smallImage = OpenAIImage("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=")
+        // 1,500,000 base64 chars -> 1,125,000 decoded bytes (> 1 MB threshold)
+        val largeImage = OpenAIImage("data:image/webp;base64," + "A".repeat(1_500_000))
+        val geminiApi = api.copy(baseUrl = GeminiBaseUrl, protocol = ApiProtocol.Gemini, backgroundResponses = false)
+        val endpointKey = geminiApi.remoteUploadEndpointKey()!!
+        val expectedRef = RemoteImageRef(RemoteImageKind.GeminiFileUri, "https://example.test/files/pre", "image/webp", endpointKey)
+        var streamedImages: List<OpenAIImage> = emptyList()
+
+        val client = object : ChatClient {
+            override suspend fun uploadImage(
+                config: OpenAIModelConfig,
+                image: OpenAIImage,
+                onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+            ): RemoteImageRef {
+                onProgress(560_000L, 1_125_000L)
+                uploadStarted.complete(Unit)
+                finishUpload.await()
+                onProgress(1_125_000L, 1_125_000L)
+                return expectedRef
+            }
+
+            override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
+                streamedImages = request.messages.last().images
+                emit(OpenAIStreamEvent.TextDelta("Instant"))
+                emit(OpenAIStreamEvent.Completed(JsonObject(emptyMap())))
+            }
+        }
+        val chatRunner = runner(client)
+        assertNull("Images <= 1 MB should skip pre-upload", chatRunner.preUploadImage(geminiApi, smallImage))
+        val pending = chatRunner.preUploadImage(geminiApi, largeImage)!!
+        runCurrent()
+        uploadStarted.await()
+
+        val turn = ChatTurn(ChatMessage(MessageRole.User, "Check", listOf(largeImage)), AiConfiguration(geminiApi))
+        val handle = chatRunner.start(
+            SavedChat("preupload-chat", 1, null, listOf(turn)),
+            pendingUploads = mapOf(largeImage.url to pending),
+        )
+        runCurrent()
+        assertEquals(OpenAIStreamEvent.UploadProgress(560_000L, 1_125_000L), handle.state.value.turns.single().uploadProgress)
+
+        finishUpload.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(expectedRef, streamedImages.single().remoteRef)
+        assertNull(handle.state.value.turns.single().uploadProgress)
+        assertEquals("Instant", handle.state.value.turns.single().answer)
+    }
 }
