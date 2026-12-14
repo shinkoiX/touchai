@@ -361,4 +361,50 @@ class ChatHistoryStoreTest {
         assertTrue(migratedBlobs.single().name.endsWith(".jpg"))
         assertEquals(updated, ChatHistoryStore(directory, cipher).load("legacy-inline"))
     }
+
+    @Test fun persistsAndSearchesFileAttachmentsViaExternalizedBinBlobs() = runBlocking {
+        val directory = temporaryFolder.newFolder()
+        val store = ChatHistoryStore(directory, cipher)
+        val pdfFile = OpenAIFile(
+            name = "Quarterly_Report.pdf",
+            mimeType = "application/pdf",
+            dataUrl = "data:application/pdf;base64," + "D".repeat(80_000),
+            sizeBytes = 60_000L,
+        )
+        val chat = SavedChat(
+            "file-chat",
+            700L,
+            null,
+            listOf(
+                turn.copy(
+                    user = ChatMessage(MessageRole.User, "", emptyList(), listOf(pdfFile)),
+                    answer = "Summary ready",
+                    generatedImages = emptyList(),
+                ),
+            ),
+        )
+        store.save(chat)
+
+        // Title falls back to filename, .jsonl omits inline base64, and blob is stored as .bin
+        assertEquals("Quarterly_Report.pdf", store.list().single().title)
+        val rawJsonl = directory.resolve("file-chat.jsonl").readText()
+        assertFalse(rawJsonl.contains("DDDD"))
+        val blobFiles = directory.resolve("blobs/file-chat").listFiles().orEmpty()
+        assertEquals(1, blobFiles.size)
+        assertTrue(blobFiles.single().name.endsWith(".bin"))
+
+        // Reload and search by filename (both warm and cold index rebuild)
+        assertEquals(chat, ChatHistoryStore(directory, cipher).load("file-chat"))
+        assertEquals(listOf("file-chat"), store.search("quarterly").map { it.entry.id })
+        assertTrue(directory.resolve("search.index").delete())
+        assertEquals(listOf("file-chat"), ChatHistoryStore(directory, cipher).search("quarterly").map { it.entry.id })
+
+        // Export & import preserve file attachment cleanly
+        val exported = java.io.ByteArrayOutputStream()
+        ChatHistoryArchive(store).exportTo(exported)
+        val importedStore = ChatHistoryStore(temporaryFolder.newFolder(), cipher)
+        assertEquals(1, ChatHistoryArchive(importedStore).importFrom(exported.toByteArray().inputStream()) {})
+        val importedChat = importedStore.load(importedStore.list().single().id)
+        assertEquals(listOf(pdfFile), importedChat.turns.single().user.files)
+    }
 }

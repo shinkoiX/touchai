@@ -30,6 +30,7 @@ internal fun extractSearchText(chat: SavedChat): String = buildString {
     // Only index the latest version of a branched conversation tree.
     chat.latestTurns.forEach { turn ->
         appendSegment(turn.user.text)
+        turn.user.files.forEach { appendSegment(it.name) }
         appendSegment(turn.answer)
         appendSegment(turn.reasoning)
         appendSegment(turn.presetName)
@@ -382,6 +383,7 @@ private class StreamingBodyScanner(private val reader: Reader) {
         var reasoning: String? = null
         var presetName: String? = null
         var model: String? = null
+        val fileNames = mutableListOf<String>()
         val citationTitles = mutableListOf<String>()
         while (true) {
             when (peekNonWhitespace()) {
@@ -392,6 +394,7 @@ private class StreamingBodyScanner(private val reader: Reader) {
             expectColon()
             when (key) {
                 "text" -> userText = readNullableString()
+                "files" -> readFileNames(fileNames)
                 "answer" -> answer = readNullableString()
                 "reasoning" -> reasoning = readNullableString()
                 "presetName" -> presetName = readNullableString()
@@ -401,11 +404,34 @@ private class StreamingBodyScanner(private val reader: Reader) {
             }
         }
         onText(userText)
+        fileNames.forEach(onText)
         onText(answer)
         onText(reasoning)
         onText(presetName)
         citationTitles.forEach(onText)
         onText(model)
+    }
+
+    private fun readFileNames(target: MutableList<String>) {
+        if (peekNonWhitespace() != '['.code) { skipValue(); return }
+        nextChar() // '['
+        while (true) {
+            when (peekNonWhitespace()) {
+                ']'.code, -1 -> { nextChar(); return }
+                ','.code -> { nextChar(); continue }
+            }
+            if (peekNonWhitespace() != '{'.code) { skipValue(); continue }
+            nextChar() // '{'
+            while (true) {
+                when (peekNonWhitespace()) {
+                    '}'.code, -1 -> { nextChar(); break }
+                    ','.code -> { nextChar(); continue }
+                }
+                val key = readString() ?: break
+                expectColon()
+                if (key == "name") readNullableString()?.let(target::add) else skipValue()
+            }
+        }
     }
 
     private fun readCitations(target: MutableList<String>) {

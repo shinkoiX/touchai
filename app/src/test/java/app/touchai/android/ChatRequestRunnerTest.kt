@@ -416,4 +416,50 @@ class ChatRequestRunnerTest {
         assertNull(handle.state.value.turns.single().uploadProgress)
         assertEquals("Instant", handle.state.value.turns.single().answer)
     }
+
+    @Test fun preUploadFileRespectsThresholdHandsOffRefAndResolvesMimeTypes() = runTest {
+        assertEquals("application/pdf", resolveMimeType("application/octet-stream", "notes.pdf"))
+        assertEquals(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            resolveMimeType(null, "spec.docx"),
+        )
+        assertEquals("text/plain", resolveMimeType(null, "Main.kt"))
+        assertEquals("text/plain", refineMimeTypeWithContent("application/octet-stream", "hello = 1\n中文配置\n".toByteArray()))
+        assertEquals("application/vnd.anki", refineMimeTypeWithContent("application/vnd.anki", byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00, 0x00)))
+        assertEquals("PDF", fileTypeBadge(OpenAIFile("notes.pdf", "application/pdf", "data:application/pdf;base64,AA==")))
+
+        val smallFile = OpenAIFile("a.txt", "text/plain", "data:text/plain;base64,aGk=", sizeBytes = 2L)
+        val largeFile = OpenAIFile("big.pdf", "application/pdf", "data:application/pdf;base64," + "A".repeat(1_500_000), sizeBytes = 1_125_000L)
+        val geminiApi = api.copy(baseUrl = GeminiBaseUrl, protocol = ApiProtocol.Gemini, backgroundResponses = false)
+        val expectedRef = RemoteImageRef(RemoteImageKind.GeminiFileUri, "https://example.test/files/pdf-1", "application/pdf", geminiApi.remoteUploadEndpointKey()!!)
+        var streamedFiles: List<OpenAIFile> = emptyList()
+
+        val client = object : ChatClient {
+            override suspend fun uploadFile(
+                config: OpenAIModelConfig,
+                file: OpenAIFile,
+                onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+            ): RemoteImageRef {
+                onProgress(1_125_000L, 1_125_000L)
+                return expectedRef
+            }
+
+            override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
+                streamedFiles = request.messages.last().files
+                emit(OpenAIStreamEvent.TextDelta("Read PDF"))
+                emit(OpenAIStreamEvent.Completed(JsonObject(emptyMap())))
+            }
+        }
+        val chatRunner = runner(client)
+        assertNull(chatRunner.preUploadFile(geminiApi, smallFile))
+        val pending = chatRunner.preUploadFile(geminiApi, largeFile)!!
+        val turn = ChatTurn(ChatMessage(MessageRole.User, "Summarize", files = listOf(largeFile)), AiConfiguration(geminiApi))
+        val handle = chatRunner.start(
+            SavedChat("file-preupload", 1, null, listOf(turn)),
+            pendingUploads = mapOf(largeFile.dataUrl to pending),
+        )
+        advanceUntilIdle()
+        assertEquals(expectedRef, streamedFiles.single().remoteRef)
+        assertEquals("Read PDF", handle.state.value.turns.single().answer)
+    }
 }

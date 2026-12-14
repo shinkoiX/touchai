@@ -71,7 +71,9 @@ data class SavedChat(
             val latest = latestTurns
             return ChatHistoryEntry(
                 id = id,
-                title = latest.first().user.text.replace(Regex("\\s+"), " ").trim().take(80).ifEmpty { "Image chat" },
+                title = latest.first().user.text.replace(Regex("\\s+"), " ").trim().take(80).ifEmpty {
+                    latest.first().user.files.firstOrNull()?.name?.take(80) ?: "Image chat"
+                },
                 updatedAt = updatedAt,
                 turnCount = latest.size,
                 pending = tree?.hasRunningNodes == true || turns.any { it.isRunning } || latest.last().isRunning,
@@ -186,7 +188,8 @@ class ChatHistoryStore(private val directory: File, private val cipher: ApiKeyCi
             val loadedBlobs = HashMap<String, String>()
             val decoded = decodeChatBody(
                 body = body,
-                decodeImageUrl = { url -> resolveImageUrl(id, url, loadedBlobs) },
+                decodeImageUrl = { url -> resolveImageUrl(id, url, loadedBlobs, mimeTypeHint = null) },
+                decodeFileUrl = { url, mimeType -> resolveImageUrl(id, url, loadedBlobs, mimeTypeHint = mimeType) },
             ) { turnObj ->
                 cipher.decrypt(turnObj.getValue("ai").jsonObject.string("encryptedApiKey"))
             }
@@ -342,10 +345,16 @@ class ChatHistoryStore(private val directory: File, private val cipher: ApiKeyCi
                 return "$BLOB_PREFIX$cachedFile"
             }
         }
-        if (!url.startsWith(DATA_IMAGE_PREFIX)) return url
-        val marker = url.indexOf(BASE64_MARKER, startIndex = DATA_IMAGE_PREFIX.length)
+        if (!url.startsWith(DATA_PREFIX)) return url
+        val marker = url.indexOf(BASE64_MARKER, startIndex = DATA_PREFIX.length)
         if (marker < 0) return url
-        val ext = extensionForSubtype(url.substring(DATA_IMAGE_PREFIX.length, marker)) ?: return url
+        val mime = url.substring(DATA_PREFIX.length, marker)
+        if (mime.isBlank()) return url
+        val ext = if (mime.startsWith("image/")) {
+            extensionForSubtype(mime.removePrefix("image/")) ?: "bin"
+        } else {
+            "bin"
+        }
         val payload = url.substring(marker + BASE64_MARKER.length)
         if (payload.isEmpty()) return url
         val bytes = try { Base64.getDecoder().decode(payload) } catch (_: IllegalArgumentException) { return url }
@@ -364,14 +373,20 @@ class ChatHistoryStore(private val directory: File, private val cipher: ApiKeyCi
         return "$BLOB_PREFIX$fileName"
     }
 
-    private fun resolveImageUrl(chatId: String, url: String, loadedBlobs: MutableMap<String, String>): String {
+    private fun resolveImageUrl(
+        chatId: String,
+        url: String,
+        loadedBlobs: MutableMap<String, String>,
+        mimeTypeHint: String? = null,
+    ): String {
         if (!url.startsWith(BLOB_PREFIX)) return url
         val fileName = url.removePrefix(BLOB_PREFIX)
-        loadedBlobs[fileName]?.let { return it }
-        val mime = mimeTypeForBlob(fileName) ?: throw IOException("Invalid image blob reference: $fileName")
+        val mime = mimeTypeForBlob(fileName, mimeTypeHint) ?: throw IOException("Invalid blob reference: $fileName")
+        val cacheKey = "$fileName|$mime"
+        loadedBlobs[cacheKey]?.let { return it }
         val bytes = File(blobDir(chatId), fileName).readBytes()
         val dataUrl = "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}"
-        loadedBlobs[fileName] = dataUrl
+        loadedBlobs[cacheKey] = dataUrl
         rememberBlob(chatId, dataUrl, fileName)
         return dataUrl
     }
@@ -438,10 +453,10 @@ class ChatHistoryStore(private val directory: File, private val cipher: ApiKeyCi
         const val COMPACT_MIN_LINES = 64
         const val BLOBS_DIR = "blobs"
         const val BLOB_PREFIX = "blob:"
-        const val DATA_IMAGE_PREFIX = "data:image/"
+        const val DATA_PREFIX = "data:"
         const val BASE64_MARKER = ";base64,"
         const val MAX_BLOB_CACHE_ENTRIES = 128
-        val BLOB_FILE_REGEX = Regex("^[0-9a-f]{64}\\.(png|jpg|webp|gif)$")
+        val BLOB_FILE_REGEX = Regex("^[0-9a-f]{64}\\.(png|jpg|webp|gif|bin)$")
         val HEX_DIGITS = "0123456789abcdef".toCharArray()
 
         fun extensionForSubtype(subtype: String): String? = when (subtype) {
@@ -452,13 +467,14 @@ class ChatHistoryStore(private val directory: File, private val cipher: ApiKeyCi
             else -> null
         }
 
-        fun mimeTypeForBlob(fileName: String): String? {
+        fun mimeTypeForBlob(fileName: String, mimeTypeHint: String? = null): String? {
             if (!BLOB_FILE_REGEX.matches(fileName)) return null
             return when (fileName.substringAfterLast('.')) {
                 "png" -> "image/png"
                 "jpg" -> "image/jpeg"
                 "webp" -> "image/webp"
                 "gif" -> "image/gif"
+                "bin" -> mimeTypeHint?.takeIf(String::isNotBlank) ?: "application/octet-stream"
                 else -> null
             }
         }

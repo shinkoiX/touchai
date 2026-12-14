@@ -66,6 +66,13 @@ data class ImageAttachment(
     val attached: Boolean get() = selectionOrder != null
 }
 
+data class FileAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val file: OpenAIFile,
+    val uploadProgress: OpenAIStreamEvent.UploadProgress? = null,
+    val uploaded: Boolean = false,
+)
+
 private val List<ImageAttachment>.nextSelectionOrder: Int get() = (mapNotNull { it.selectionOrder }.maxOrNull() ?: 0) + 1
 
 private fun List<ImageAttachment>.withScreenshotAttachment(attached: Boolean): List<ImageAttachment> {
@@ -108,6 +115,7 @@ data class OpenAIChatUiState(
     val invoking: Boolean = false,
     val capturingScreenshot: Boolean = false,
     val attachments: List<ImageAttachment> = emptyList(),
+    val fileAttachments: List<FileAttachment> = emptyList(),
     val croppingImageId: String? = null,
     val prompt: String = "",
     val selectedPreset: String? = null,
@@ -186,6 +194,7 @@ class OpenAIChatViewModel(
     private val requestUpdates = mutableMapOf<String, Job>()
     private val imageJobs = mutableMapOf<String, Job>()
     private val uploadJobs = mutableMapOf<String, Pair<PendingImageUpload, Job>>()
+    private val fileUploadJobs = mutableMapOf<String, Pair<PendingImageUpload, Job>>()
     private var captureJob: Job? = null
     private var captureRequested = false
     private var presetSaveJob: Job? = null
@@ -520,6 +529,7 @@ class OpenAIChatViewModel(
                         lastSecondaryAi = restoredSecondaryAi ?: it.lastSecondaryAi,
                         prompt = "",
                         attachments = emptyList(),
+                        fileAttachments = emptyList(),
                         croppingImageId = null,
                         historyOpen = false,
                         historyQuery = "",
@@ -588,7 +598,7 @@ class OpenAIChatViewModel(
             clearRequestObservers()
             imageJobs.values.toList().forEach { it.cancelAndJoin() }
             imageJobs.clear()
-            update { it.copy(chatId = UUID.randomUUID().toString(), chatTree = ChatTree(), turns = emptyList(), pairedPane = null, activePairSlot = 0, attachments = emptyList(), croppingImageId = null, error = null) }
+            update { it.copy(chatId = UUID.randomUUID().toString(), chatTree = ChatTree(), turns = emptyList(), pairedPane = null, activePairSlot = 0, attachments = emptyList(), fileAttachments = emptyList(), croppingImageId = null, error = null) }
             try {
                 val bitmap = capture()
                 presetSaveJob?.join()
@@ -633,6 +643,7 @@ class OpenAIChatViewModel(
         imageJobs.values.forEach { it.cancel() }
         imageJobs.clear()
         uploadJobs.keys.toList().forEach(::cancelUpload)
+        fileUploadJobs.keys.toList().forEach(::cancelFileUpload)
     }
 
     private fun cancelUpload(id: String) {
@@ -640,6 +651,76 @@ class OpenAIChatViewModel(
             observer.cancel()
             pending.cancel()
         }
+    }
+
+    private fun cancelFileUpload(id: String) {
+        fileUploadJobs.remove(id)?.let { (pending, observer) ->
+            observer.cancel()
+            pending.cancel()
+        }
+    }
+
+    fun attachFile(file: OpenAIFile) {
+        val attachment = FileAttachment(file = file)
+        update { state ->
+            state.copy(fileAttachments = state.fileAttachments + attachment, error = null)
+        }
+        startPreUploadFile(attachment.id, file)
+    }
+
+    fun removeFile(id: String) {
+        cancelFileUpload(id)
+        update { it.copy(fileAttachments = it.fileAttachments.filterNot { file -> file.id == id }, error = null) }
+    }
+
+    private fun updateFile(id: String, transform: (FileAttachment) -> FileAttachment) = update { state ->
+        state.copy(fileAttachments = state.fileAttachments.map { if (it.id == id) transform(it) else it })
+    }
+
+    private fun startPreUploadFile(id: String, file: OpenAIFile) {
+        val state = _uiState.value
+        if (!state.ready) return
+        if (state.fileAttachments.none { it.id == id }) return
+        val api = state.activeSlotAi.api
+        val endpointKey = api.remoteUploadEndpointKey() ?: return
+        if (file.remoteRef?.endpointKey == endpointKey) {
+            updateFile(id) { it.copy(uploadProgress = null, uploaded = true) }
+            return
+        }
+        val existing = fileUploadJobs[id]?.first
+        if (existing != null && existing.endpointKey == endpointKey && existing.deferred.isActive) return
+        cancelFileUpload(id)
+        val pending = requests.preUploadFile(api, file) ?: return
+        val observer = viewModelScope.launch {
+            val progressJob = launch {
+                pending.progress.collect { progress ->
+                    if (progress != null) {
+                        updateFile(id) { it.copy(uploadProgress = progress, uploaded = false) }
+                    }
+                }
+            }
+            try {
+                val ref = pending.deferred.await()
+                if (fileUploadJobs[id]?.first === pending) fileUploadJobs.remove(id)
+                updateFile(id) { current ->
+                    if (current.file.dataUrl != file.dataUrl) current
+                    else if (ref != null) current.copy(
+                        file = current.file.copy(remoteRef = ref),
+                        uploadProgress = null,
+                        uploaded = true,
+                    )
+                    else current.copy(uploadProgress = null, uploaded = false)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (fileUploadJobs[id]?.first === pending) fileUploadJobs.remove(id)
+                updateFile(id) { it.copy(uploadProgress = null, uploaded = false) }
+            } finally {
+                progressJob.cancel()
+            }
+        }
+        fileUploadJobs[id] = pending to observer
     }
 
     private fun startPreUpload(id: String, input: OpenAIImage) {
@@ -716,11 +797,27 @@ class OpenAIChatViewModel(
                 startPreUpload(attachment.id, input)
             }
         }
+        state.fileAttachments.forEach { attachment ->
+            if (endpointKey == null) {
+                cancelFileUpload(attachment.id)
+                if (attachment.uploadProgress != null || attachment.uploaded) {
+                    updateFile(attachment.id) { it.copy(uploadProgress = null, uploaded = false) }
+                }
+            } else if (attachment.file.remoteRef?.endpointKey == endpointKey) {
+                if (!attachment.uploaded || attachment.uploadProgress != null) {
+                    updateFile(attachment.id) { it.copy(uploadProgress = null, uploaded = true) }
+                }
+            } else {
+                if (attachment.uploaded) updateFile(attachment.id) { it.copy(uploaded = false) }
+                startPreUploadFile(attachment.id, attachment.file)
+            }
+        }
     }
 
     private fun takePendingUploadsFor(
         api: OpenAIModelConfig,
         attachments: List<ImageAttachment>,
+        fileAttachments: List<FileAttachment> = emptyList(),
     ): Map<String, PendingImageUpload> {
         val endpointKey = api.remoteUploadEndpointKey() ?: return emptyMap()
         val handedOff = LinkedHashMap<String, PendingImageUpload>()
@@ -731,6 +828,17 @@ class OpenAIChatViewModel(
             val (pending, observer) = entry
             if (pending.endpointKey == endpointKey && pending.deferred.isActive) {
                 uploadJobs.remove(attachment.id)
+                observer.cancel()
+                handedOff[url] = pending
+            }
+        }
+        fileAttachments.forEach { attachment ->
+            val url = attachment.file.dataUrl
+            if (attachment.file.remoteRef?.endpointKey == endpointKey) return@forEach
+            val entry = fileUploadJobs[attachment.id] ?: return@forEach
+            val (pending, observer) = entry
+            if (pending.endpointKey == endpointKey && pending.deferred.isActive) {
+                fileUploadJobs.remove(attachment.id)
                 observer.cancel()
                 handedOff[url] = pending
             }
@@ -930,8 +1038,12 @@ class OpenAIChatViewModel(
         val preset = snapshot.settings.presets.find { it.id == snapshot.selectedPreset }
         val prompt = snapshot.prompt.trim()
         val images = snapshot.sendingImages.map { it.image!! }
-        if (prompt.isBlank() && images.isEmpty()) { reportError("Enter a message, choose a preset, or attach an image."); return }
-        val user = ChatMessage(MessageRole.User, prompt, images)
+        val files = snapshot.fileAttachments.map { it.file }
+        if (prompt.isBlank() && images.isEmpty() && files.isEmpty()) {
+            reportError("Enter a message, choose a preset, or attach a file or image.")
+            return
+        }
+        val user = ChatMessage(MessageRole.User, prompt, images, files)
         if (snapshot.isDualMode) {
             val primaryAi = snapshot.selectedAi
             val primaryError = apiError(primaryAi.api, requireCredentials = true)
@@ -942,8 +1054,8 @@ class OpenAIChatViewModel(
                 update { it.copy(settingsOpen = true, settingsDraft = it.settings, error = "2nd AI: $secondaryError") }
                 return
             }
-            val primaryPending = takePendingUploadsFor(primaryAi.api, snapshot.sendingImages)
-            val secondaryPending = takePendingUploadsFor(secondaryAi.api, snapshot.sendingImages)
+            val primaryPending = takePendingUploadsFor(primaryAi.api, snapshot.sendingImages, snapshot.fileAttachments)
+            val secondaryPending = takePendingUploadsFor(secondaryAi.api, snapshot.sendingImages, snapshot.fileAttachments)
             clearImageJobs()
             val primaryTurn = ChatTurn(user, primaryAi, preset?.name, uploadProgress = initialUploadProgress(primaryPending))
             val secondaryTurn = ChatTurn(user, secondaryAi, preset?.name, uploadProgress = initialUploadProgress(secondaryPending))
@@ -976,6 +1088,7 @@ class OpenAIChatViewModel(
                 state.copy(
                     prompt = "",
                     attachments = emptyList(),
+                    fileAttachments = emptyList(),
                     croppingImageId = null,
                     error = null,
                     lastSecondaryAi = state.temporarySecondaryAi ?: state.presetSecondaryAi ?: state.lastSecondaryAi ?: secondaryAi,
@@ -995,7 +1108,7 @@ class OpenAIChatViewModel(
             val ai = snapshot.activeSlotAi
             val error = apiError(ai.api, requireCredentials = true)
             if (error != null) { update { it.copy(settingsOpen = true, settingsDraft = it.settings, error = error) }; return }
-            val pendingUploads = takePendingUploadsFor(ai.api, snapshot.sendingImages)
+            val pendingUploads = takePendingUploadsFor(ai.api, snapshot.sendingImages, snapshot.fileAttachments)
             clearImageJobs()
             val newTurn = ChatTurn(user, ai, preset?.name, uploadProgress = initialUploadProgress(pendingUploads))
             lateinit var nextPane: ChatPaneState
@@ -1010,6 +1123,7 @@ class OpenAIChatViewModel(
                 state.copy(
                     prompt = "",
                     attachments = emptyList(),
+                    fileAttachments = emptyList(),
                     croppingImageId = null,
                     error = null,
                     chatTree = nextTree,
@@ -1197,7 +1311,7 @@ class OpenAIChatViewModel(
         update { it.copy(chatId = UUID.randomUUID().toString(), ready = false, temporaryAi = null,
             chatTree = ChatTree(), turns = emptyList(), pairedPane = null, activePairSlot = 0,
             searchHighlightQuery = "", searchMatchIndex = 0,
-            prompt = "", attachments = emptyList(), croppingImageId = null, error = null) }
+            prompt = "", attachments = emptyList(), fileAttachments = emptyList(), croppingImageId = null, error = null) }
         loadSettings()
     }
 

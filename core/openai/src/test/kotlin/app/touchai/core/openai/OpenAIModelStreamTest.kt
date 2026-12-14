@@ -452,4 +452,76 @@ class OpenAIModelStreamTest {
         assertEquals("file-vision-42", imgPart["file_id"]?.jsonPrimitive?.content)
         assertNull(imgPart["image_url"])
     }
+
+    @Test fun uploadsFilesAcrossGeminiResponsesAndChatCompletions() = runBlocking {
+        val pdfBytes = "%PDF-1.4\nhello".toByteArray(Charsets.UTF_8)
+        val pdfFile = OpenAIFile(
+            name = "report.pdf",
+            mimeType = "application/pdf",
+            dataUrl = "data:application/pdf;base64,${java.util.Base64.getEncoder().encodeToString(pdfBytes)}",
+            sizeBytes = pdfBytes.size.toLong(),
+        )
+        val videoFile = OpenAIFile(
+            name = "clip.mp4",
+            mimeType = "video/mp4",
+            dataUrl = "data:video/mp4;base64,${java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 1 })}",
+            sizeBytes = 32L,
+        )
+
+        // 1. Gemini Files API upload with PROCESSING -> ACTIVE poll
+        val geminiConfig = config(ApiProtocol.Gemini).copy(baseUrl = server.url("/v1beta").toString().trimEnd('/'))
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"file":{"name":"files/vid-1","uri":"https://example.test/v1beta/files/vid-1","mimeType":"video/mp4","state":"PROCESSING"}}"""),
+        )
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"name":"files/vid-1","uri":"https://example.test/v1beta/files/vid-1","mimeType":"video/mp4","state":"ACTIVE"}"""),
+        )
+        val geminiRef = model.uploadFile(geminiConfig, videoFile)
+        assertNotNull(geminiRef)
+        assertEquals(RemoteImageKind.GeminiFileUri, geminiRef!!.kind)
+        assertEquals("/upload/v1beta/files?uploadType=media", server.takeRequest().path)
+        assertEquals("/v1beta/files/vid-1", server.takeRequest().path)
+
+        val geminiBody = buildRequestBody(
+            geminiConfig,
+            OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Analyze", files = listOf(pdfFile, videoFile.copy(remoteRef = geminiRef))))),
+        )
+        val geminiParts = geminiBody.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray
+        assertEquals("document", geminiParts[1].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("application/pdf", geminiParts[1].jsonObject["mime_type"]?.jsonPrimitive?.content)
+        assertNotNull(geminiParts[1].jsonObject["data"])
+        assertEquals("video", geminiParts[2].jsonObject["type"]?.jsonPrimitive?.content)
+        assertEquals("https://example.test/v1beta/files/vid-1", geminiParts[2].jsonObject["uri"]?.jsonPrimitive?.content)
+
+        // 2. OpenAI Responses Files API upload (purpose=user_data) + input_file
+        val responsesConfig = config(ApiProtocol.Responses)
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/json").setBody("""{"id":"file-doc-7"}"""),
+        )
+        val openAiRef = model.uploadFile(responsesConfig, pdfFile)
+        assertNotNull(openAiRef)
+        val uploadReq = server.takeRequest().body.readUtf8()
+        assertTrue(uploadReq.contains("user_data"))
+        assertTrue(uploadReq.contains("filename=\"report.pdf\""))
+
+        val respBody = buildRequestBody(
+            responsesConfig,
+            OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Summarize", files = listOf(pdfFile.copy(remoteRef = openAiRef))))),
+        )
+        val respPart = respBody.getValue("input").jsonArray.single().jsonObject.getValue("content").jsonArray[1].jsonObject
+        assertEquals("input_file", respPart["type"]?.jsonPrimitive?.content)
+        assertEquals("file-doc-7", respPart["file_id"]?.jsonPrimitive?.content)
+
+        // 3. Chat Completions inline file block
+        val chatBody = buildRequestBody(
+            config(ApiProtocol.ChatCompletions),
+            OpenAIRequest(listOf(ChatMessage(MessageRole.User, "Read", files = listOf(pdfFile)))),
+        )
+        val chatPart = chatBody.getValue("messages").jsonArray.single().jsonObject.getValue("content").jsonArray[1].jsonObject
+        assertEquals("file", chatPart["type"]?.jsonPrimitive?.content)
+        assertEquals("report.pdf", chatPart.getValue("file").jsonObject["filename"]?.jsonPrimitive?.content)
+        assertEquals(pdfFile.dataUrl, chatPart.getValue("file").jsonObject["file_data"]?.jsonPrimitive?.content)
+    }
 }

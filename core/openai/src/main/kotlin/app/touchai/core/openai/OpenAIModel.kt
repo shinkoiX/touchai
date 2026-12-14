@@ -46,50 +46,100 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
     ): RemoteImageRef? {
         val endpointKey = config.remoteUploadEndpointKey() ?: return null
         val parsed = decodeInlineImage(image.url) ?: return null
-        return try {
-            when (config.requestProtocol) {
-                ApiProtocol.Gemini -> uploadGeminiImage(config, parsed, endpointKey, onProgress)
-                ApiProtocol.Responses -> uploadOpenAiImage(config, parsed, endpointKey, onProgress)
-                ApiProtocol.ChatCompletions -> null
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            null
-        }
+        return uploadPayload(
+            config = config,
+            payload = UploadBinaryPayload("image.${parsed.extension}", parsed.mimeType, parsed.bytes),
+            openAiPurpose = "vision",
+            endpointKey = endpointKey,
+            onProgress = onProgress,
+        )
     }
 
-    private suspend fun uploadGeminiImage(
+    override suspend fun uploadFile(
         config: OpenAIModelConfig,
-        image: DecodedInlineImage,
+        file: OpenAIFile,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? {
+        val endpointKey = config.remoteUploadEndpointKey() ?: return null
+        val bytes = decodeDataUrlBytes(file.dataUrl) ?: return null
+        return uploadPayload(
+            config = config,
+            payload = UploadBinaryPayload(file.name.ifBlank { "file" }, file.mimeType.ifBlank { "application/octet-stream" }, bytes),
+            openAiPurpose = "user_data",
+            endpointKey = endpointKey,
+            onProgress = onProgress,
+        )
+    }
+
+    private suspend fun uploadPayload(
+        config: OpenAIModelConfig,
+        payload: UploadBinaryPayload,
+        openAiPurpose: String,
+        endpointKey: String,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? = try {
+        when (config.requestProtocol) {
+            ApiProtocol.Gemini -> uploadGeminiFile(config, payload, endpointKey, onProgress)
+            ApiProtocol.Responses -> uploadOpenAiFile(config, payload, openAiPurpose, endpointKey, onProgress)
+            ApiProtocol.ChatCompletions -> null
+        }
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun uploadGeminiFile(
+        config: OpenAIModelConfig,
+        payload: UploadBinaryPayload,
         endpointKey: String,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
     ): RemoteImageRef? {
         val uploadUrl = buildGeminiUploadUrl(config.baseUrl) ?: return null
-        onProgress(0L, image.bytes.size.toLong())
+        onProgress(0L, payload.bytes.size.toLong())
+        val contentType = try { ContentType.parse(payload.mimeType) } catch (_: Exception) { ContentType.Application.OctetStream }
         val response = coroutineScope {
             httpClient.post(uploadUrl) {
                 authorize(config)
                 timeout { requestTimeoutMillis = maxOf(config.timeoutMillis, 120_000L) }
-                setBody(ProgressReadChannelContent(image.bytes, ContentType.parse(image.mimeType), this@coroutineScope, onProgress))
+                setBody(ProgressReadChannelContent(payload.bytes, contentType, this@coroutineScope, onProgress))
             }
         }
         if (!response.status.isSuccess()) return null
-        val fileObj = Json.parseToJsonElement(response.bodyAsText()).jsonObject["file"] as? JsonObject ?: return null
+        var fileObj = Json.parseToJsonElement(response.bodyAsText()).jsonObject["file"] as? JsonObject ?: return null
+        val fileName = fileObj.string("name")
+        var state = fileObj.string("state")
+        // Videos and large documents may briefly remain in PROCESSING until Gemini finishes indexing them.
+        var polls = 0
+        while (state == "PROCESSING" && !fileName.isNullOrBlank() && polls < GEMINI_FILE_POLL_LIMIT) {
+            delay(GEMINI_FILE_POLL_INTERVAL_MS)
+            polls++
+            val statusUrl = "${config.baseUrl.trim().trimEnd('/')}/${fileName.trimStart('/')}"
+            val statusResp = httpClient.get(statusUrl) {
+                authorize(config)
+                timeout { requestTimeoutMillis = 15_000L }
+            }
+            if (!statusResp.status.isSuccess()) break
+            val parsed = Json.parseToJsonElement(statusResp.bodyAsText()).jsonObject
+            fileObj = (parsed["file"] as? JsonObject) ?: parsed
+            state = fileObj.string("state")
+        }
+        if (state == "FAILED" || state == "PROCESSING") return null
         val uri = fileObj.string("uri")?.takeIf(String::isNotBlank) ?: return null
-        val resolvedMime = fileObj.string("mimeType")?.takeIf(String::isNotBlank) ?: image.mimeType
+        val resolvedMime = fileObj.string("mimeType")?.takeIf(String::isNotBlank) ?: payload.mimeType
         return RemoteImageRef(RemoteImageKind.GeminiFileUri, uri, resolvedMime, endpointKey)
     }
 
-    private suspend fun uploadOpenAiImage(
+    private suspend fun uploadOpenAiFile(
         config: OpenAIModelConfig,
-        image: DecodedInlineImage,
+        payload: UploadBinaryPayload,
+        purpose: String,
         endpointKey: String,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
     ): RemoteImageRef? {
         val uploadUrl = "${config.baseUrl.trim().trimEnd('/')}/files"
         val boundary = "----TouchAiUpload${UUID.randomUUID().toString().replace("-", "")}"
-        val multipartBytes = buildMultipartVisionFile(boundary, image)
+        val multipartBytes = buildMultipartFileUpload(boundary, purpose, payload)
         onProgress(0L, multipartBytes.size.toLong())
         val response = coroutineScope {
             httpClient.post(uploadUrl) {
@@ -107,7 +157,7 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
         }
         if (!response.status.isSuccess()) return null
         val id = Json.parseToJsonElement(response.bodyAsText()).jsonObject.string("id")?.takeIf(String::isNotBlank) ?: return null
-        return RemoteImageRef(RemoteImageKind.OpenAiFileId, id, image.mimeType, endpointKey)
+        return RemoteImageRef(RemoteImageKind.OpenAiFileId, id, payload.mimeType, endpointKey)
     }
 
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest): Flow<OpenAIStreamEvent> = flow {
@@ -155,7 +205,9 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
             var rejectedEffortBody: String? = null
             var rejectedTierBody: String? = null
             val allowRemoteImageFallback = attempts < maxAttempts &&
-                currentRequest.messages.any { m -> m.images.any { it.remoteRef != null } }
+                currentRequest.messages.any { m ->
+                    m.images.any { it.remoteRef != null } || m.files.any { it.remoteRef != null }
+                }
             streamWithBody(
                 config = currentConfig,
                 requestBody = bodyWithSummary,
@@ -186,8 +238,11 @@ class OpenAIModel(private val httpClient: HttpClient) : ChatClient {
             if (rejectedRemoteImageRef) {
                 currentRequest = currentRequest.copy(
                     messages = currentRequest.messages.map { message ->
-                        if (message.images.isEmpty()) message
-                        else message.copy(images = message.images.map { it.copy(remoteRef = null) })
+                        if (message.images.isEmpty() && message.files.isEmpty()) message
+                        else message.copy(
+                            images = message.images.map { it.copy(remoteRef = null) },
+                            files = message.files.map { it.copy(remoteRef = null) },
+                        )
                     },
                 )
                 continue
@@ -941,7 +996,20 @@ private const val UPLOAD_PROGRESS_MIN_BYTES = 64 * 1024
 private const val UPLOAD_CHUNK_BYTES = 16 * 1024
 private const val UPLOAD_PROGRESS_INTERVAL_NANOS = 80_000_000L
 
+private const val GEMINI_FILE_POLL_LIMIT = 30
+private const val GEMINI_FILE_POLL_INTERVAL_MS = 1_000L
+
 private data class DecodedInlineImage(val mimeType: String, val extension: String, val bytes: ByteArray)
+private data class UploadBinaryPayload(val fileName: String, val mimeType: String, val bytes: ByteArray)
+
+private fun decodeDataUrlBytes(url: String): ByteArray? {
+    if (!url.startsWith("data:")) return null
+    val marker = url.indexOf(";base64,")
+    if (marker < 0) return null
+    val payload = url.substring(marker + ";base64,".length)
+    if (payload.isEmpty()) return null
+    return try { Base64.getDecoder().decode(payload) } catch (_: IllegalArgumentException) { null }
+}
 
 private fun decodeInlineImage(url: String): DecodedInlineImage? {
     if (!url.startsWith("data:image/")) return null
@@ -968,16 +1036,17 @@ internal fun buildGeminiUploadUrl(baseUrl: String): String? {
     return "${trimmed.substring(0, versionIdx)}/upload${trimmed.substring(versionIdx)}/files?uploadType=media"
 }
 
-private fun buildMultipartVisionFile(boundary: String, image: DecodedInlineImage): ByteArray {
+private fun buildMultipartFileUpload(boundary: String, purpose: String, payload: UploadBinaryPayload): ByteArray {
+    val safeName = payload.fileName.replace("\"", "_").replace("\r", "").replace("\n", "")
     val out = ByteArrayOutputStream()
     fun writeAscii(text: String) = out.write(text.toByteArray(Charsets.UTF_8))
     writeAscii("--$boundary\r\n")
     writeAscii("Content-Disposition: form-data; name=\"purpose\"\r\n\r\n")
-    writeAscii("vision\r\n")
+    writeAscii("$purpose\r\n")
     writeAscii("--$boundary\r\n")
-    writeAscii("Content-Disposition: form-data; name=\"file\"; filename=\"image.${image.extension}\"\r\n")
-    writeAscii("Content-Type: ${image.mimeType}\r\n\r\n")
-    out.write(image.bytes)
+    writeAscii("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"\r\n")
+    writeAscii("Content-Type: ${payload.mimeType}\r\n\r\n")
+    out.write(payload.bytes)
     writeAscii("\r\n--$boundary--\r\n")
     return out.toByteArray()
 }

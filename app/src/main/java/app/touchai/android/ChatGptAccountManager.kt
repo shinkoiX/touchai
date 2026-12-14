@@ -117,6 +117,14 @@ class ChatGptChatClient(private val delegate: ChatClient, private val accounts: 
         delegate.uploadImage(config, image, onProgress)
     } else null
 
+    override suspend fun uploadFile(
+        config: OpenAIModelConfig,
+        file: OpenAIFile,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? = if (config.authentication == AuthenticationMethod.ApiKey) {
+        delegate.uploadFile(config, file, onProgress)
+    } else null
+
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest): Flow<OpenAIStreamEvent> = flow {
         if (config.authentication == AuthenticationMethod.ApiKey) emitAll(delegate.stream(config, request))
         else accounts.authorized(config.chatGptAccountId ?: error("Select a ChatGPT account in Settings.")) { token ->

@@ -58,6 +58,13 @@ data class OpenAIImage(
     val detail: String = "auto",
     val remoteRef: RemoteImageRef? = null,
 )
+data class OpenAIFile(
+    val name: String,
+    val mimeType: String,
+    val dataUrl: String,
+    val sizeBytes: Long = 0L,
+    val remoteRef: RemoteImageRef? = null,
+)
 data class GeneratedImage(val id: String, val image: OpenAIImage)
 enum class MessageRole(val value: String) { User("user"), Assistant("assistant") }
 
@@ -65,6 +72,7 @@ data class ChatMessage(
     val role: MessageRole,
     val text: String,
     val images: List<OpenAIImage> = emptyList(),
+    val files: List<OpenAIFile> = emptyList(),
 )
 
 enum class RequestPurpose { Chat, Retry, Resume, ConnectionTest }
@@ -116,6 +124,11 @@ interface ChatClient {
     suspend fun uploadImage(
         config: OpenAIModelConfig,
         image: OpenAIImage,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): RemoteImageRef? = null
+    suspend fun uploadFile(
+        config: OpenAIModelConfig,
+        file: OpenAIFile,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): RemoteImageRef? = null
 }
@@ -171,7 +184,7 @@ fun buildRequestBody(
                 })
                 (request.openingMessages + request.messages).forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)
-                    if (message.images.isEmpty()) {
+                    if (message.images.isEmpty() && message.files.isEmpty()) {
                         put("content", message.text)
                     } else {
                         putJsonArray("content") {
@@ -184,6 +197,13 @@ fun buildRequestBody(
                                 putJsonObject("image_url") {
                                     put("url", image.url)
                                     put("detail", image.detail)
+                                }
+                            }) }
+                            message.files.forEach { file -> add(buildJsonObject {
+                                put("type", "file")
+                                putJsonObject("file") {
+                                    put("filename", file.name)
+                                    put("file_data", file.dataUrl)
                                 }
                             }) }
                         }
@@ -210,7 +230,7 @@ fun buildRequestBody(
                 }
                 (request.openingMessages + request.messages).forEach { message -> add(buildJsonObject {
                     put("role", message.role.value)
-                    if (message.images.isEmpty()) {
+                    if (message.images.isEmpty() && message.files.isEmpty()) {
                         put("content", message.text)
                     } else {
                         putJsonArray("content") {
@@ -225,6 +245,18 @@ fun buildRequestBody(
                                 }
                                 if (ref != null) put("file_id", ref.value) else put("image_url", image.url)
                                 put("detail", image.detail)
+                            }) }
+                            message.files.forEach { file -> add(buildJsonObject {
+                                put("type", "input_file")
+                                val ref = file.remoteRef?.takeIf {
+                                    it.kind == RemoteImageKind.OpenAiFileId && endpointKey != null && it.endpointKey == endpointKey
+                                }
+                                if (ref != null) {
+                                    put("file_id", ref.value)
+                                } else {
+                                    put("filename", file.name)
+                                    put("file_data", file.dataUrl)
+                                }
                             }) }
                         }
                     }
@@ -264,11 +296,12 @@ fun buildRequestBody(
                 inputMessages.forEach { message -> add(buildJsonObject {
                     put("type", if (message.role == MessageRole.User) "user_input" else "model_output")
                     putJsonArray("content") {
-                        if (message.text.isNotBlank() || message.images.isEmpty()) add(buildJsonObject {
+                        if (message.text.isNotBlank() || (message.images.isEmpty() && message.files.isEmpty())) add(buildJsonObject {
                             put("type", "text")
                             put("text", message.text)
                         })
                         message.images.forEach { image -> add(geminiImage(image, endpointKey)) }
+                        message.files.forEach { file -> add(geminiFile(file, endpointKey)) }
                     }
                 }) }
             }
@@ -308,4 +341,31 @@ private fun geminiImage(image: OpenAIImage, endpointKey: String? = null): JsonOb
         } else put("uri", image.url)
     }
     if (image.detail == "low" || image.detail == "high") put("resolution", image.detail)
+}
+
+private fun geminiFile(file: OpenAIFile, endpointKey: String? = null): JsonObject = buildJsonObject {
+    val mime = file.mimeType.lowercase()
+    val blockType = when {
+        mime.startsWith("audio/") -> "audio"
+        mime.startsWith("video/") -> "video"
+        mime.startsWith("image/") -> "image"
+        else -> "document"
+    }
+    put("type", blockType)
+    val ref = file.remoteRef?.takeIf {
+        it.kind == RemoteImageKind.GeminiFileUri && endpointKey != null && it.endpointKey == endpointKey
+    }
+    if (ref != null) {
+        put("uri", ref.value)
+        put("mime_type", ref.mimeType)
+    } else {
+        val marker = file.dataUrl.indexOf(";base64,")
+        if (file.dataUrl.startsWith("data:") && marker > 0) {
+            put("mime_type", file.mimeType)
+            put("data", file.dataUrl.substring(marker + ";base64,".length))
+        } else {
+            put("uri", file.dataUrl)
+            put("mime_type", file.mimeType)
+        }
+    }
 }

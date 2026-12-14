@@ -61,8 +61,8 @@ private fun openUiUserInstructionTurns(userInstructions: String): List<ChatMessa
 internal const val PRE_UPLOAD_MIN_BYTES: Long = 1L * 1024L * 1024L
 
 internal fun estimatedInlineImageBytes(url: String): Long {
-    if (!url.startsWith("data:image/")) return 0L
-    val marker = url.indexOf(";base64,", startIndex = "data:image/".length)
+    if (!url.startsWith("data:")) return 0L
+    val marker = url.indexOf(";base64,", startIndex = "data:".length)
     if (marker < 0) return 0L
     val payloadLen = url.length - (marker + ";base64,".length)
     if (payloadLen <= 0) return 0L
@@ -112,11 +112,35 @@ class ChatRequestRunner(
         minBytes: Long = PRE_UPLOAD_MIN_BYTES,
     ): PendingImageUpload? {
         val endpointKey = config.remoteUploadEndpointKey() ?: return null
+        if (!image.url.startsWith("data:image/")) return null
         if (estimatedInlineImageBytes(image.url) <= minBytes) return null
         val progress = MutableStateFlow<OpenAIStreamEvent.UploadProgress?>(null)
         val deferred = scope.async {
             try {
                 client.uploadImage(config, image) { sent, total ->
+                    progress.value = OpenAIStreamEvent.UploadProgress(sent, total)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return PendingImageUpload(endpointKey, progress.asStateFlow(), deferred)
+    }
+
+    fun preUploadFile(
+        config: OpenAIModelConfig,
+        file: OpenAIFile,
+        minBytes: Long = PRE_UPLOAD_MIN_BYTES,
+    ): PendingImageUpload? {
+        val endpointKey = config.remoteUploadEndpointKey() ?: return null
+        val size = if (file.sizeBytes > 0L) file.sizeBytes else estimatedInlineImageBytes(file.dataUrl)
+        if (size <= minBytes) return null
+        val progress = MutableStateFlow<OpenAIStreamEvent.UploadProgress?>(null)
+        val deferred = scope.async {
+            try {
+                client.uploadFile(config, file) { sent, total ->
                     progress.value = OpenAIStreamEvent.UploadProgress(sent, total)
                 }
             } catch (error: CancellationException) {
@@ -415,13 +439,19 @@ class ChatRequestRunner(
         turn: ChatTurn,
         pendingUploads: Map<String, PendingImageUpload>,
     ): ChatMessage {
-        if (pendingUploads.isEmpty() || turn.user.images.isEmpty()) return turn.user
+        if (pendingUploads.isEmpty() || (turn.user.images.isEmpty() && turn.user.files.isEmpty())) return turn.user
         val endpointKey = turn.ai.api.remoteUploadEndpointKey() ?: return turn.user
-        val matching = turn.user.images.mapNotNull { image ->
+        val matchingImages = turn.user.images.mapNotNull { image ->
             if (image.remoteRef?.endpointKey == endpointKey) return@mapNotNull null
             val pending = pendingUploads[image.url]?.takeIf { it.endpointKey == endpointKey } ?: return@mapNotNull null
             image.url to pending
         }
+        val matchingFiles = turn.user.files.mapNotNull { file ->
+            if (file.remoteRef?.endpointKey == endpointKey) return@mapNotNull null
+            val pending = pendingUploads[file.dataUrl]?.takeIf { it.endpointKey == endpointKey } ?: return@mapNotNull null
+            file.dataUrl to pending
+        }
+        val matching = (matchingImages + matchingFiles).distinctBy { it.first }
         if (matching.isEmpty()) return turn.user
         val resolvedRefs = HashMap<String, RemoteImageRef>()
         coroutineScope {
@@ -455,7 +485,10 @@ class ChatRequestRunner(
         val updatedImages = turn.user.images.map { image ->
             resolvedRefs[image.url]?.let { ref -> image.copy(remoteRef = ref) } ?: image
         }
-        return turn.user.copy(images = updatedImages)
+        val updatedFiles = turn.user.files.map { file ->
+            resolvedRefs[file.dataUrl]?.let { ref -> file.copy(remoteRef = ref) } ?: file
+        }
+        return turn.user.copy(images = updatedImages, files = updatedFiles)
     }
 
     private suspend fun OpenAIRequest.withOpenUiInstructions(ai: AiConfiguration): OpenAIRequest {

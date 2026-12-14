@@ -66,6 +66,13 @@ class ChatHistoryArchive(private val history: ChatHistoryRepository) {
                         Base64.getDecoder().decode(image.url.substringAfter(','))
                         validateImage(image)
                     }
+                    turn.user.files.forEach { file ->
+                        require(file.name.isNotBlank() && file.mimeType.isNotBlank()) { "A chat contains an invalid file attachment." }
+                        require(file.dataUrl.startsWith("data:") && ";base64," in file.dataUrl) {
+                            "A chat contains an unsupported file encoding."
+                        }
+                        Base64.getDecoder().decode(file.dataUrl.substringAfter(";base64,"))
+                    }
                     return turn
                 }
                 val tree = decodedBody.tree?.let { rawTree ->

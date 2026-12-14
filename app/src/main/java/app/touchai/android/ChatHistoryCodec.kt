@@ -12,6 +12,14 @@ internal fun encodeChatTurn(
     putJsonArray("images") { turn.user.images.forEach { image -> add(buildJsonObject {
         put("url", encodeImageUrl(image.url)); put("detail", image.detail)
     }) } }
+    if (turn.user.files.isNotEmpty()) {
+        putJsonArray("files") { turn.user.files.forEach { file -> add(buildJsonObject {
+            put("name", file.name)
+            put("mimeType", file.mimeType)
+            put("dataUrl", encodeImageUrl(file.dataUrl))
+            put("sizeBytes", file.sizeBytes)
+        }) } }
+    }
     put("presetName", turn.presetName); put("answer", turn.answer)
     if (turn.reasoning.isNotEmpty()) put("reasoning", turn.reasoning)
     put("status", if (encryptedApiKey == null && turn.isRunning) TurnStatus.Interrupted.name else turn.status.name)
@@ -44,13 +52,25 @@ internal fun decodeChatTurn(
     value: JsonObject,
     apiKey: String,
     decodeImageUrl: (String) -> String = { it },
+    decodeFileUrl: (String, String) -> String = { url, _ -> decodeImageUrl(url) },
 ): ChatTurn {
     val ai = value.getValue("ai").jsonObject
     val status = TurnStatus.valueOf(value.string("status"))
+    val files = (value["files"] as? JsonArray).orEmpty().map { item ->
+        item.jsonObject.let { obj ->
+            val mimeType = obj.string("mimeType")
+            OpenAIFile(
+                name = obj.string("name"),
+                mimeType = mimeType,
+                dataUrl = decodeFileUrl(obj.string("dataUrl"), mimeType),
+                sizeBytes = obj["sizeBytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+            )
+        }
+    }
     return ChatTurn(
         user = ChatMessage(MessageRole.User, value.string("text"), value.getValue("images").jsonArray.map { item ->
             item.jsonObject.let { OpenAIImage(decodeImageUrl(it.string("url")), it.string("detail")) }
-        }),
+        }, files),
         ai = AiConfiguration(OpenAIModelConfig(
             apiKey = apiKey, model = ai.string("model"), baseUrl = ai.string("baseUrl"),
             protocol = ApiProtocol.valueOf(ai.string("protocol")), reasoningEffort = ai.optionalString("reasoningEffort"),
@@ -134,6 +154,7 @@ internal fun encodeChatBody(
 internal fun decodeChatBody(
     body: JsonObject,
     decodeImageUrl: (String) -> String = { it },
+    decodeFileUrl: (String, String) -> String = { url, _ -> decodeImageUrl(url) },
     decryptApiKey: (JsonObject) -> String,
 ): DecodedChatBody {
     val selectedPreset = body.optionalString("selectedPreset")
@@ -141,7 +162,7 @@ internal fun decodeChatBody(
     val pairSlot = body["pairSlot"]?.jsonPrimitive?.intOrNull
     val latestTurns = body.getValue("turns").jsonArray.map { item ->
         val obj = item.jsonObject
-        decodeChatTurn(obj, decryptApiKey(obj), decodeImageUrl)
+        decodeChatTurn(obj, decryptApiKey(obj), decodeImageUrl, decodeFileUrl)
     }
     val treeObj = body["tree"] as? JsonObject
     if (treeObj != null) {
@@ -152,7 +173,7 @@ internal fun decodeChatBody(
                 latestTurns[turnIndex]
             } else {
                 val turnJson = obj.getValue("turn").jsonObject
-                decodeChatTurn(turnJson, decryptApiKey(turnJson), decodeImageUrl)
+                decodeChatTurn(turnJson, decryptApiKey(turnJson), decodeImageUrl, decodeFileUrl)
             }
             ChatTreeNode(
                 id = obj.string("id"),

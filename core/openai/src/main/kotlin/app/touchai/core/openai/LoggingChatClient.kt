@@ -25,6 +25,12 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
     ): RemoteImageRef? = client.uploadImage(config, image, onProgress)
 
+    override suspend fun uploadFile(
+        config: OpenAIModelConfig,
+        file: OpenAIFile,
+        onProgress: (sentBytes: Long, totalBytes: Long) -> Unit,
+    ): RemoteImageRef? = client.uploadFile(config, file, onProgress)
+
     override fun stream(config: OpenAIModelConfig, request: OpenAIRequest) = flow {
         val started = System.nanoTime()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000
@@ -57,6 +63,8 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
             }
             put("messageCount", request.messages.size)
             put("imageCount", request.messages.sumOf { it.images.size })
+            val fileCount = request.messages.sumOf { it.files.size }
+            if (fileCount > 0) put("fileCount", fileCount)
             put("inputCharacters", request.instructions.length + request.responsesDeveloperMessage.orEmpty().length +
                 request.openingMessages.sumOf { it.text.length } + request.messages.sumOf { it.text.length })
             putJsonArray("messages") {
@@ -65,6 +73,17 @@ class LoggingChatClient(private val client: ChatClient, private val logs: Reques
                     put("text", message.text)
                     put("imageCount", message.images.size)
                     putJsonArray("imageDetail") { message.images.forEach { add(it.detail) } }
+                    if (message.files.isNotEmpty()) {
+                        putJsonArray("files") {
+                            message.files.forEach { file ->
+                                add(buildJsonObject {
+                                    put("name", file.name)
+                                    put("mimeType", file.mimeType)
+                                    put("sizeBytes", file.sizeBytes)
+                                })
+                            }
+                        }
+                    }
                 }) }
             }
         })

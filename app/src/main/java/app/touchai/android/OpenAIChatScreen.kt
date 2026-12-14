@@ -77,6 +77,7 @@ import app.touchai.core.markdown.StreamingMarkdown
 import app.touchai.core.markdown.applyHighlightSpans
 import app.touchai.core.markdown.findHighlightRanges
 import app.touchai.core.openai.AuthenticationMethod
+import app.touchai.core.openai.OpenAIFile
 import app.touchai.core.openai.OpenAIImage
 import app.touchai.core.openai.OpenAIStreamEvent
 import app.touchai.core.openai.wireServiceTier
@@ -102,8 +103,9 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     val compactKeyboard = compact && WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val scope = rememberCoroutineScope()
     var imageToLoad by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var fileToLoad by rememberSaveable { mutableStateOf<Uri?>(null) }
     var cameraPhoto by rememberSaveable { mutableStateOf<Uri?>(null) }
-    val loadingImage = imageToLoad != null || cameraPhoto != null
+    val loadingImage = imageToLoad != null || cameraPhoto != null || fileToLoad != null
     var attachmentMenuOpen by remember { mutableStateOf(false) }
     val exportHistory = rememberDateRangeExport("touchai-chat-history") { uri, range ->
         viewModel.exportHistory(range) {
@@ -117,6 +119,9 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         imageToLoad = uri
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        fileToLoad = uri
     }
     fun clearCameraPhoto() {
         cameraPhoto?.let { context.contentResolver.delete(it, null, null) }
@@ -137,6 +142,23 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
         catch (error: Exception) { viewModel.reportError("Could not load image: ${error.message}") }
         if (isCamera) clearCameraPhoto()
         imageToLoad = null
+    }
+    LaunchedEffect(fileToLoad) {
+        val uri = fileToLoad ?: return@LaunchedEffect
+        val mime = context.contentResolver.getType(uri)
+        if (FileAttachmentLoader.isRasterImageMime(mime)) {
+            fileToLoad = null
+            imageToLoad = uri
+            return@LaunchedEffect
+        }
+        try {
+            viewModel.attachFile(FileAttachmentLoader.load(context, uri))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            viewModel.reportError("Could not load file: ${error.message}")
+        }
+        fileToLoad = null
     }
     LaunchedEffect(state.effortNotice) {
         state.effortNotice?.let { notice ->
@@ -266,7 +288,7 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
                     if (state.error == null) CircularProgressIndicator(strokeWidth = 2.dp)
                     else FilledTonalButton(onClick = viewModel::loadSettings) { Text("Retry") }
                 }
-                state.turns.isEmpty() && state.attachments.isEmpty() -> EmptyState(
+                state.turns.isEmpty() && state.attachments.isEmpty() && state.fileAttachments.isEmpty() -> EmptyState(
                     showSetup = !quickAccess.connected || (quickAccess.options.notification && !quickAccess.notificationsAllowed),
                     onSetup = openSettings,
                     modifier = Modifier.padding(top = topOverlayDp, bottom = bottomOverlayDp),
@@ -335,6 +357,27 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
                                     activeMatch = turnActiveMatch?.takeIf { it.section != SearchMatchSection.User },
                                     onActiveMatchPositioned = reportActivePosition,
                                 )
+                            }
+                        }
+                    }
+                    if (state.fileAttachments.isNotEmpty()) {
+                        val fileScroll = rememberScrollState()
+                        LaunchedEffect(state.fileAttachments.lastOrNull()?.id, fileScroll.maxValue) {
+                            fileScroll.scrollTo(fileScroll.maxValue)
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(fileScroll),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            state.fileAttachments.forEach { attachment ->
+                                key(attachment.id) {
+                                    FileAttachmentCard(
+                                        file = attachment.file,
+                                        uploadProgress = attachment.uploadProgress,
+                                        uploaded = attachment.uploaded,
+                                        onDelete = { viewModel.removeFile(attachment.id) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -618,6 +661,10 @@ fun OpenAIChatScreen(viewModel: OpenAIChatViewModel, runtime: QuickAccessRuntime
                             DropdownMenuItem(text = { Text("Choose image") }, onClick = {
                                 attachmentMenuOpen = false
                                 picker.launch("image/*")
+                            })
+                            DropdownMenuItem(text = { Text("Choose file") }, onClick = {
+                                attachmentMenuOpen = false
+                                filePicker.launch(arrayOf("*/*"))
                             })
                             DropdownMenuItem(text = { Text("Take photo") }, onClick = {
                                 attachmentMenuOpen = false
@@ -1005,6 +1052,7 @@ private fun UserMessage(
                 turn.presetName?.let { Text(it, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold) }
                 val activeUpload = if (turn.isRunning) turn.uploadProgress else null
                 turn.user.images.forEach { SentImage(it, uploadProgress = activeUpload) }
+                turn.user.files.forEach { SentFileCard(it, uploadProgress = activeUpload) }
                 if (turn.user.text.isNotBlank()) {
                     val activeOrdinal = remember(turn.user.text, highlightTerms, activeMatch) {
                         activeMatch?.let { match ->
@@ -1846,5 +1894,203 @@ internal fun formatUploadBytes(bytes: Long): String {
         "$kb KB"
     } else {
         String.format(Locale.US, "%.1f MB", clamped / (1024.0 * 1024.0))
+    }
+}
+
+@Composable
+private fun FileAttachmentCard(
+    file: OpenAIFile,
+    uploadProgress: OpenAIStreamEvent.UploadProgress?,
+    uploaded: Boolean,
+    onDelete: () -> Unit,
+) {
+    val shape = MaterialTheme.shapes.medium
+    val isUploading = uploadProgress != null && uploadProgress.totalBytes > 0L
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier.widthIn(min = 160.dp, max = 230.dp),
+    ) {
+        Box {
+            Row(
+                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FileBadge(fileTypeBadge(file), uploaded = uploaded && !isUploading)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = file.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    val subtitle = if (file.sizeBytes > 0L) formatUploadBytes(file.sizeBytes) else file.mimeType
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(28.dp).semantics { contentDescription = "Delete file" },
+                ) {
+                    AppIcon(R.drawable.ic_close, null, size = 16.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (isUploading) {
+                CompactFileUploadOverlay(
+                    progress = uploadProgress,
+                    shape = shape,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SentFileCard(
+    file: OpenAIFile,
+    uploadProgress: OpenAIStreamEvent.UploadProgress? = null,
+) {
+    val shape = MaterialTheme.shapes.medium
+    val isUploading = uploadProgress != null && uploadProgress.totalBytes > 0L && uploadProgress.sentBytes < uploadProgress.totalBytes
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier.widthIn(min = 160.dp, max = 260.dp),
+    ) {
+        Box {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FileBadge(fileTypeBadge(file), uploaded = false)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = file.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (file.sizeBytes > 0L) {
+                        Text(
+                            text = formatUploadBytes(file.sizeBytes),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            if (isUploading) {
+                CompactFileUploadOverlay(
+                    progress = uploadProgress,
+                    shape = shape,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileBadge(label: String, uploaded: Boolean) {
+    Box {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+            contentColor = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.defaultMinSize(minWidth = 38.dp, minHeight = 34.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (uploaded) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp).size(15.dp).semantics {
+                    contentDescription = "File uploaded"
+                },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    AppIcon(R.drawable.ic_check, null, size = 10.dp, tint = MaterialTheme.colorScheme.onPrimary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactFileUploadOverlay(
+    progress: OpenAIStreamEvent.UploadProgress?,
+    shape: androidx.compose.ui.graphics.Shape,
+    modifier: Modifier = Modifier,
+) {
+    val total = progress?.totalBytes ?: 0L
+    val sent = progress?.sentBytes?.coerceIn(0L, total) ?: 0L
+    val determinate = total > 0L && sent < total
+    val targetFraction = if (total > 0L) (sent.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    val animatedFraction by animateFloatAsState(targetFraction, label = "fileUploadOverlay")
+    val percent = (targetFraction * 100f).roundToInt().coerceIn(0, 100)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(Color.Black.copy(alpha = 0.52f))
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (determinate) {
+            CircularProgressIndicator(
+                progress = { animatedFraction },
+                modifier = Modifier.size(20.dp),
+                color = Color.White,
+                trackColor = Color.White.copy(alpha = 0.25f),
+                strokeWidth = 2.5.dp,
+                strokeCap = StrokeCap.Round,
+            )
+            Text(
+                text = "$percent% · ${formatUploadBytes(sent)} / ${formatUploadBytes(total)}",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                color = Color.White,
+                trackColor = Color.White.copy(alpha = 0.25f),
+                strokeWidth = 2.5.dp,
+                strokeCap = StrokeCap.Round,
+            )
+            Text(
+                text = "Processing…",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                maxLines = 1,
+            )
+        }
     }
 }
